@@ -338,6 +338,7 @@ async def run(
             await hk
         leftover = await queue.stop()  # running jobs report INTERRUPTED + clean up before the session closes
         await notify_interrupted(bot, [db.get_job(h.job.id) or h.job for h in leftover])
+        await deliverer.aclose()  # stops the warm X screenshot browser, if one is running
         await extractor.aclose()
         await bot.session.close()
         db.close()

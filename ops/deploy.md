@@ -95,6 +95,17 @@ To include screenshots after X media, install [Google Chrome](https://www.google
 location. The bot captures the public X embed in sandboxed headless Chrome. When X returns an unavailable embed for a
 sensitive post, the bot can render a caption image in Chrome using the username and text from its public media lookup.
 
+By default (`X_SCREENSHOT_WARM=true`) one renderer process keeps Chrome warm between X posts, with a fresh isolated
+browser context per post, instead of starting Python, Playwright and Chrome for every post (measured on the VPS:
+~8-11 s per caption image cold, ~3-5 s warm, byte-identical output). It runs outside the bot process with the same
+sanitised environment (no bot token), a private `0700` home under the unit's private `/tmp` and the same request
+allowlist; it starts on the first X post, is recycled every 100 renders, stops after 5 idle minutes, and is killed and
+replaced if it stops answering. While warm it holds about 330 MB and ~95 threads, plus ~150 MB and ~35 threads per
+parallel render (`X_SCREENSHOT_CONCURRENCY`, default 2). With the default `MemoryMax=2G` / `TasksMax=256` keep
+`MAX_CONCURRENT_JOBS` and `X_SCREENSHOT_CONCURRENCY` at 2; raise both unit limits before raising either setting.
+Set `X_SCREENSHOT_WARM=false` to go back to one browser process per post. A caption image Telegram already holds is
+resent by `file_id` for repeat links (same TTL as `MEDIA_CACHE_TTL_SECONDS`), so no browser runs at all for those.
+
 ## 4. Configuration, secrets & Instagram Stories session
 
 `.env` must be owned by the service user with mode `0600`. Key production settings:

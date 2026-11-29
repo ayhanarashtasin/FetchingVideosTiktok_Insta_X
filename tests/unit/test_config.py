@@ -38,6 +38,7 @@ def test_documented_defaults():
     assert s.bot_api_mode == "hosted"
     assert s.local_bot_api_url == "http://127.0.0.1:8081"
     assert s.allowed_user_ids == []
+    assert s.x_screenshot_warm is True and s.x_screenshot_concurrency == 2
 
 
 def test_loopback_defaults_avoid_public_binds():

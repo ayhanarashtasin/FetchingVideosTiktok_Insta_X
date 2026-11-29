@@ -146,6 +146,22 @@ those limits. For `direct_url=true` jobs, `telegram_s` includes Telegram's own d
 Repeat requests for the same post may reuse a cached Telegram `file_id` (`MEDIA_CACHE_TTL_SECONDS`), which skips
 extraction and upload.
 
+## X caption images (screenshots) are missing or slow
+
+The caption image follows the X media; the media is never held back for it. Journal lines to look for:
+
+* `X screenshot worker started` / `X screenshot worker stopped reason=idle|recycle|shutdown|...` — the warm renderer
+  process starting on the first X post, stopping after 5 idle minutes, or being replaced every 100 renders. Normal.
+* `X screenshot unavailable reason=unavailable|error|timeout` — no image for that post (deleted, protected, or the
+  embed did not render in time). The media was still delivered.
+* `X screenshot worker stopped answering; restarting it` or `X screenshot worker failed to start` — Chrome hung or is
+  missing. After a failed start the bot waits 60 s before trying again. Check that Google Chrome is installed at its
+  standard location and that `systemctl show tmd-bot -p TasksCurrent -p MemoryCurrent` is well below `TasksMax` /
+  `MemoryMax`.
+
+`X_SCREENSHOT_WARM=false` in `.env` (then restart) goes back to one browser process per post. Repeat links reuse the
+image Telegram already holds; `MEDIA_CACHE_TTL_SECONDS=0` turns that off together with the media file_id cache.
+
 ## Collecting a safe report
 
 * **Linux VPS:**

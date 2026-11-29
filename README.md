@@ -42,8 +42,9 @@ defeating a login, CAPTCHA or rate limit, group chats.
   * Windows: `winget install Gyan.FFmpeg` (then open a new terminal so `PATH` updates)
   * Ubuntu/Debian: `sudo apt-get install -y ffmpeg` (installed automatically by `ops/setup-ubuntu.sh`)
 * **Git** (for cloning and updates)
-* **[Google Chrome](https://www.google.com/chrome/)** for X screenshots. The bot runs it headlessly with a temporary
-  profile. If no caption image can be made, any successfully retrieved media is still delivered.
+* **[Google Chrome](https://www.google.com/chrome/)** for X screenshots. The bot runs it headlessly in a separate
+  process with a fresh browser context per post, kept warm between posts (`X_SCREENSHOT_WARM`). If no caption image
+  can be made, any successfully retrieved media is still delivered.
 
 No Docker, separate Node.js install, or external database is needed.
 

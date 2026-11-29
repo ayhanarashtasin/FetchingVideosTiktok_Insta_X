@@ -77,7 +77,7 @@ from app.media.delivery_plan import (
     plan_delivery,
 )
 from app.media.probe import HASH_VIDEO_LIMIT
-from app.media.x_screenshot import capture_x_post
+from app.media.x_screenshot import XScreenshotWorker, capture_x_post
 from app.services.cleanup import WorkspaceManager
 from app.storage.db import CachedMediaItem, CachedPost, CachedScreenshot, Database
 
@@ -195,7 +195,21 @@ class TelegramDeliverer:
         self._sleep = sleep
         self._file_ids: OrderedDict[FileKey, tuple[str, float]] = OrderedDict()
         self._delivered_cache: OrderedDict[str, list[CachedMediaItem]] = OrderedDict()
-        self._screenshot_slot = asyncio.Semaphore(1)
+        self._screenshot_slot = asyncio.Semaphore(1)  # one-shot browser processes, one at a time
+        # Started on the first X post, stopped when idle: nothing runs until a caption image is needed.
+        self._screenshot_worker = (
+            XScreenshotWorker(
+                proxy=settings.egress_proxy_url,
+                min_free_bytes=settings.min_free_disk_bytes,
+                concurrency=settings.x_screenshot_concurrency,
+            )
+            if settings.x_screenshot_warm
+            else None
+        )
+
+    async def aclose(self) -> None:
+        if self._screenshot_worker is not None:
+            await self._screenshot_worker.aclose()
 
     def take_confirmed_cache_items(self, job_id: str) -> list[CachedMediaItem] | None:
         return self._delivered_cache.pop(job_id, None)
@@ -666,14 +680,16 @@ class TelegramDeliverer:
     # ------------------------------------------------------------------ extras
     async def prepare_post_screenshot(self, job: JobRecord, post_id: str, workspace: Path) -> bytes | None:
         """Capture the X embed while its media is being processed."""
+        options: dict[str, Any] = {
+            "max_bytes": self._s.file_cap_bytes,
+            "min_free_bytes": self._s.min_free_disk_bytes,
+            "proxy": self._s.egress_proxy_url,
+        }
         try:
+            if self._screenshot_worker is not None:  # the warm worker bounds its own concurrency
+                return await capture_x_post(post_id, workspace, **options, worker=self._screenshot_worker)
             async with self._screenshot_slot:
-                return await capture_x_post(
-                    post_id, workspace,
-                    max_bytes=self._s.file_cap_bytes,
-                    min_free_bytes=self._s.min_free_disk_bytes,
-                    proxy=self._s.egress_proxy_url,
-                )  # fmt: skip
+                return await capture_x_post(post_id, workspace, **options)
         except Exception as exc:
             log_event(log, logging.WARNING, "could not capture X post", job_id=job.id,
                       error_type=type(exc).__name__)  # fmt: skip

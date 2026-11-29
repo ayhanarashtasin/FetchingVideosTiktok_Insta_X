@@ -101,6 +101,10 @@ class Settings(BaseSettings):
     fast_api_enabled: bool = True
     direct_telegram_url: bool = True
     media_cache_ttl_seconds: Annotated[int, Field(ge=0, le=604_800)] = 86_400
+    # One warm browser process renders X caption images (false: a fresh browser process per post, as before).
+    x_screenshot_warm: bool = True
+    # Parallel caption renders in that process. Each adds ~150 MB and ~35 threads: mind the unit's TasksMax/MemoryMax.
+    x_screenshot_concurrency: Annotated[int, Field(ge=1, le=4)] = 2
 
     # --- retention / cleanup ---------------------------------------------------------
     job_metadata_ttl_hours: Annotated[int, Field(ge=1, le=168)] = 24
