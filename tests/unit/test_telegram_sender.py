@@ -26,7 +26,7 @@ from aiogram.exceptions import (
     TelegramServerError,
 )
 from aiogram.methods import GetMe, SendMediaGroup, SendVideo
-from aiogram.types import Video
+from aiogram.types import Document, PhotoSize, Video
 
 from app.core.contracts import (
     Completeness,
@@ -632,3 +632,94 @@ async def test_unrelated_exceptions_inside_a_send_propagate(env):
 
 def test_unused_imports_guard():
     assert uuid and OWNER
+
+
+# --- X caption image: remembered after a confirmed send, resent by reference ------------------------------------
+X_POST_ID = "1700000000000000000"
+
+
+class _CaptionImageSession(FakeSession):
+    """Answers photo/document sends like Telegram: an upload gets a new file_id, a resend keeps its reference."""
+
+    async def make_request(self, bot, method, timeout=None):
+        result = await super().make_request(bot, method, timeout)
+        name = type(method).__name__
+        if name == "SendPhoto":
+            ref = method.photo if isinstance(method.photo, str) else f"photo-{len(self.calls)}"
+            return result.model_copy(update={"photo": [PhotoSize(file_id=ref, file_unique_id=ref, width=5, height=5)]})
+        if name == "SendDocument":
+            ref = method.document if isinstance(method.document, str) else f"doc-{len(self.calls)}"
+            return result.model_copy(update={"document": Document(file_id=ref, file_unique_id=ref)})
+        return result
+
+
+def _caption_env(tmp_path, **settings) -> Env:
+    env = Env(tmp_path, url=f"https://x.com/someone/status/{X_POST_ID}", **settings)
+    env.bot, env.session = make_bot(_CaptionImageSession())
+    env.deliverer = TelegramDeliverer(env.bot, env.db, env.settings, env.ws_mgr)
+    return env
+
+
+def _rejected(name: str):
+    return lambda method: TelegramBadRequest(method=M, message="Bad Request") if type(method).__name__ == name else None
+
+
+async def test_confirmed_caption_image_is_remembered_and_resent_by_reference(tmp_path):
+    env = _caption_env(tmp_path)
+    await env.deliverer.deliver_post_screenshot(env.job, b"png-bytes", post_id=X_POST_ID)
+    assert env.session.uploads == [("x-post.png", b"png-bytes")]
+    shot = env.deliverer.cached_post_screenshot(env.job, X_POST_ID)
+    assert shot is not None and shot.send_as == "photo"
+
+    assert await env.deliverer.deliver_cached_post_screenshot(env.job, shot, post_id=X_POST_ID)
+    resend = env.session.of("SendPhoto")[-1]
+    assert resend.photo == shot.file_id and env.session.uploads == [("x-post.png", b"png-bytes")]  # no re-upload
+    rows = env.db.list_deliveries(env.job.id)
+    assert [(r.batch_index, r.positions, r.outcome) for r in rows] == [(0, [], "sent"), (1, [], "sent")]
+    assert all(r.message_ids for r in rows)
+
+
+async def test_a_caption_image_sent_as_a_document_is_resent_as_a_document(tmp_path):
+    env = _caption_env(tmp_path)
+    env.session.fail = _rejected("SendPhoto")  # e.g. a very tall post exceeds native photo dimensions
+    await env.deliverer.deliver_post_screenshot(env.job, b"tall-png", post_id=X_POST_ID)
+    shot = env.deliverer.cached_post_screenshot(env.job, X_POST_ID)
+    assert shot is not None and shot.send_as == "document"
+    env.session.fail = None
+    assert await env.deliverer.deliver_cached_post_screenshot(env.job, shot, post_id=X_POST_ID)
+    assert env.session.of("SendDocument")[-1].document == shot.file_id
+
+
+@pytest.mark.parametrize("ttl", [86_400, 0])
+async def test_caption_image_is_remembered_only_after_a_confirmed_send_with_the_cache_on(tmp_path, ttl):
+    env = _caption_env(tmp_path, media_cache_ttl_seconds=ttl)
+    env.session.fail = lambda method: TelegramNetworkError(method=M, message="timeout")
+    await env.deliverer.deliver_post_screenshot(env.job, b"png", post_id=X_POST_ID)
+    assert env.db.list_deliveries(env.job.id)[-1].outcome == "unknown"
+    assert env.db.get_post_screenshot(env.job.platform, X_POST_ID) is None  # ambiguous: never remembered
+
+    env.session.fail = None
+    await env.deliverer.deliver_post_screenshot(env.job, b"png", post_id=X_POST_ID)
+    remembered = env.db.get_post_screenshot(env.job.platform, X_POST_ID)
+    assert (remembered is not None) is (ttl > 0)
+    assert (env.deliverer.cached_post_screenshot(env.job, X_POST_ID) is not None) is (ttl > 0)
+
+
+async def test_a_rejected_stored_caption_image_is_evicted_without_a_delivery_record(tmp_path):
+    env = _caption_env(tmp_path)
+    await env.deliverer.deliver_post_screenshot(env.job, b"png", post_id=X_POST_ID)
+    shot = env.deliverer.cached_post_screenshot(env.job, X_POST_ID)
+    env.session.fail = _rejected("SendPhoto")  # Telegram no longer knows that file_id: nothing was sent
+    assert not await env.deliverer.deliver_cached_post_screenshot(env.job, shot, post_id=X_POST_ID)
+    assert env.db.get_post_screenshot(env.job.platform, X_POST_ID) is None
+    assert len(env.db.list_deliveries(env.job.id)) == 1
+
+
+async def test_an_ambiguous_resend_is_recorded_and_never_repeated(tmp_path):
+    env = _caption_env(tmp_path)
+    await env.deliverer.deliver_post_screenshot(env.job, b"png", post_id=X_POST_ID)
+    shot = env.deliverer.cached_post_screenshot(env.job, X_POST_ID)
+    env.session.fail = lambda method: TelegramNetworkError(method=M, message="timeout")
+    assert await env.deliverer.deliver_cached_post_screenshot(env.job, shot, post_id=X_POST_ID)  # do not re-render
+    assert env.db.list_deliveries(env.job.id)[-1].outcome == "unknown"
+    assert env.db.get_post_screenshot(env.job.platform, X_POST_ID) == shot

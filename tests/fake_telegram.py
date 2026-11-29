@@ -196,8 +196,11 @@ class FakeTelegramServer:
         if method in {"sendMessage"}:
             return self._message(chat_id, text=call.fields.get("text", ""))
         if method == "sendPhoto":
-            # Real Telegram re-compresses native photos to <= 1280 px; model a typical result.
-            sizes = [{"file_id": "a", "file_unique_id": "a", "width": 1280, "height": 720, "file_size": 90_000}]
+            # Real Telegram re-compresses native photos to <= 1280 px; model a typical result. Like videos, an upload
+            # gets a content-derived file_id and a resend by reference keeps it, so tests can prove reuse.
+            uploaded = next(iter(call.files.values()), None)
+            file_id = "a-" + hashlib.sha256(uploaded[1]).hexdigest()[:16] if uploaded else call.fields.get("photo", "a")
+            sizes = [{"file_id": file_id, "file_unique_id": file_id, "width": 1280, "height": 720, "file_size": 90_000}]
             return self._message(chat_id, photo=sizes, **_caption(call))
         if method == "sendAudio":
             name, data = next(iter(call.files.values()), ("audio.mp3", b""))
@@ -210,8 +213,10 @@ class FakeTelegramServer:
             }
             return self._message(chat_id, audio=audio, **_caption(call))
         if method == "sendDocument":
-            name, data = next(iter(call.files.values()), ("file", b""))
-            doc = {"file_id": "d", "file_unique_id": "d", "file_name": name, "file_size": len(data)}
+            uploaded = next(iter(call.files.values()), None)
+            name, data = uploaded or ("file", b"")
+            file_id = "d-" + hashlib.sha256(data).hexdigest()[:16] if uploaded else call.fields.get("document", "d")
+            doc = {"file_id": file_id, "file_unique_id": file_id, "file_name": name, "file_size": len(data)}
             return self._message(chat_id, document=doc, **_caption(call))
         if method == "sendVideo":
             uploaded = next(iter(call.files.values()), None)

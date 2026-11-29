@@ -30,6 +30,7 @@ from app.core.contracts import (
     DeliveryOutcome,
     ExtractionResult,
     ItemKind,
+    JobRecord,
     JobState,
     Platform,
     PostManifest,
@@ -43,7 +44,7 @@ from app.core.retry import retry_async
 from app.core.url_validator import UrlKind, ValidatedUrl
 from app.logging_setup import log_event, redact
 from app.services.cleanup import WorkspaceManager
-from app.storage.db import CachedPost, Database
+from app.storage.db import CachedPost, CachedScreenshot, Database
 
 log = logging.getLogger(__name__)
 _TIKTOK_MIN_COOLDOWN_SECONDS = 60.0
@@ -195,28 +196,31 @@ class JobRunner:
         ctx.resolved_post_hint = validated.post_hint
         prepare_screenshot = getattr(self.deliverer, "prepare_post_screenshot", None)
         send_screenshot = getattr(self.deliverer, "deliver_post_screenshot", None)
+        post_id = validated.post_id
+        wants_screenshot = bool(
+            job.platform is Platform.X and post_id and prepare_screenshot is not None and send_screenshot is not None
+        )
+        cached_screenshot = None
+        if wants_screenshot:
+            # A repeat link reuses the caption image Telegram already holds: no browser render at all.
+            lookup = getattr(self.deliverer, "cached_post_screenshot", None)
+            cached_screenshot = lookup(job, post_id) if lookup is not None else None
         screenshot_task = None
         try:
-            if (
-                job.platform is Platform.X
-                and validated.post_id
-                and prepare_screenshot is not None
-                and send_screenshot is not None
-                and not handle.cancel_event.is_set()
-            ):
-                screenshot_task = asyncio.create_task(prepare_screenshot(job, validated.post_id, workspace))
+            if wants_screenshot and cached_screenshot is None and not handle.cancel_event.is_set():
+                screenshot_task = asyncio.create_task(prepare_screenshot(job, post_id, workspace))
             await self._deliver_post(handle, validated, workspace, ctx)
             if (
-                screenshot_task is not None
-                and send_screenshot is not None
+                wants_screenshot
                 and ctx.outcome
                 and ctx.outcome.confirmed_positions
                 and not ctx.outcome.unknown_positions
                 and not handle.cancel_event.is_set()
             ):
-                image = await screenshot_task
-                if image and not handle.cancel_event.is_set():
-                    await send_screenshot(job, image)
+                await self._send_post_screenshot(
+                    handle, job, post_id, workspace, cached_screenshot, screenshot_task, prepare_screenshot,
+                    send_screenshot,
+                )  # fmt: skip
             if (
                 ctx.state is JobState.COMPLETED
                 and ctx.single_photo
@@ -231,6 +235,32 @@ class JobRunner:
             drop_discovery = getattr(self.extractor, "drop_cached_discovery", None)
             if drop_discovery is not None:
                 drop_discovery(handle.request.job_id, validated.platform)
+
+    async def _send_post_screenshot(
+        self,
+        handle: JobHandle,
+        job: JobRecord,
+        post_id: str,
+        workspace: Path,
+        cached: CachedScreenshot | None,
+        task: asyncio.Task[bytes | None] | None,
+        prepare: Callable[..., Awaitable[bytes | None]],
+        send: Callable[..., Awaitable[None]],
+    ) -> None:
+        """Follow confirmed X media with the post's caption image: Telegram's stored copy when there is one,
+        otherwise the render that started alongside the media."""
+        if cached is not None:
+            resend = getattr(self.deliverer, "deliver_cached_post_screenshot", None)
+            if resend is not None and await resend(job, cached, post_id=post_id):
+                return
+            # Telegram definitely rejected the stored file_id, so nothing was sent: render this post once more.
+            image = await prepare(job, post_id, workspace)
+        elif task is not None:
+            image = await task
+        else:
+            return
+        if image and not handle.cancel_event.is_set():
+            await send(job, image, post_id=post_id)
 
     async def _deliver_post(self, handle: JobHandle, validated: ValidatedUrl, workspace: Path, ctx: RunContext) -> None:
         job_id = handle.job.id

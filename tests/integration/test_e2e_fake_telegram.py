@@ -59,8 +59,30 @@ def media_group(server, index=-1):
     return call, items, uploads
 
 
-def is_screenshot(call):
+def _uploads_screenshot(call):
     return any(name == "x-post.png" for name, _ in call.files.values())
+
+
+def screenshot_file_ids(server):
+    """file_ids Telegram returned for uploaded X caption images."""
+    ids = set()
+    for call in server.calls:
+        if call.reply and _uploads_screenshot(call):
+            ids.update(m["file_id"] for m in call.reply.get("photo") or [call.reply.get("document")] if m)
+    return ids
+
+
+def is_screenshot(call, server=None):
+    """An uploaded caption image, or (given the server) a resend of one by its stored file_id."""
+    if _uploads_screenshot(call):
+        return True
+    if server is None or call.files:
+        return False
+    return (call.fields.get("photo") or call.fields.get("document")) in screenshot_file_ids(server)
+
+
+def reused_screenshot(call, server):
+    return not call.files and "caption" not in call.fields and is_screenshot(call, server)
 
 
 @pytest.mark.parametrize("scenario", ["mp3", "cached", "aac", "silent", "bad_audio", "missing_slide", "send_failure"])
@@ -237,16 +259,22 @@ async def test_platform_button_commands_control_fresh_and_cached_photo_results(
             await set_button(enabled, message_id=50 + number * 2)
             await e.say(url, message_id=51 + number * 2)
             await e.server.wait_for(
-                lambda count=number: sum(not is_screenshot(c) for c in e.server.calls_of("sendPhoto")) == count
+                lambda count=number: (
+                    sum(not is_screenshot(c, e.server) for c in e.server.calls_of("sendPhoto")) == count
+                )
             )
             await e.idle()
-            cached_photo = [c for c in e.server.calls_of("sendPhoto") if not is_screenshot(c)][-1]
+            cached_photo = [c for c in e.server.calls_of("sendPhoto") if not is_screenshot(c, e.server)][-1]
             assert not cached_photo.files and cached_photo.fields["photo"] == photo.reply["photo"][-1]["file_id"]
             assert ("reply_markup" in cached_photo.fields) is enabled
         if platform is Platform.X:
-            assert x_screenshot_stub == [X_POST.rsplit("/", 1)[-1]] * 4
+            # Rendered once; every later job resends Telegram's stored copy instead of opening a browser again.
+            assert x_screenshot_stub == [X_POST.rsplit("/", 1)[-1]]
             photo_calls = e.server.calls_of("sendPhoto")
-            assert [is_screenshot(call) for call in photo_calls] == [False, True, True, False, True, False, True]
+            assert [is_screenshot(c, e.server) for c in photo_calls] == [False, True, True, False, True, False, True]
+            first, *later = [c for c in photo_calls if is_screenshot(c, e.server)]
+            assert _uploads_screenshot(first) and all(reused_screenshot(c, e.server) for c in later)
+            assert {c.fields["photo"] for c in later} == {first.reply["photo"][-1]["file_id"]}
         else:
             assert not x_screenshot_stub
     finally:
@@ -307,15 +335,16 @@ async def test_maxcap_compresses_x_video_and_keeps_capped_and_uncapped_cache_ent
         assert normal.fields["video"] != cached.fields["video"]
         assert [job["video_cap_bytes"] for job in e.jobs()] == [None, limit, limit, None]
 
-        deliveries = [call for call in e.server.calls if call.method == "sendVideo" or is_screenshot(call)]
+        deliveries = [call for call in e.server.calls if call.method == "sendVideo" or is_screenshot(call, e.server)]
         assert [call.method for call in deliveries] == ["sendVideo", "sendPhoto"] * 4
         assert all(call.fields["caption"] == X_POST for call in deliveries[::2])
-        assert all(
-            next(iter(call.files.values())) == ("x-post.png", media.png.read_bytes()) and "caption" not in call.fields
-            for call in deliveries[1::2]
-        )
+        first_shot, *later_shots = deliveries[1::2]
+        assert next(iter(first_shot.files.values())) == ("x-post.png", media.png.read_bytes())
+        assert "caption" not in first_shot.fields
+        assert all(reused_screenshot(call, e.server) for call in later_shots)
+        assert {call.fields["photo"] for call in later_shots} == {first_shot.reply["photo"][-1]["file_id"]}
         assert all(call.fields.get("text") != post_text for call in e.server.calls_of("sendMessage"))
-        assert x_screenshot_stub == [X_POST.rsplit("/", 1)[-1]] * 4
+        assert x_screenshot_stub == [X_POST.rsplit("/", 1)[-1]]  # rendered once for all four jobs
         assert all(job["delivered_count"] == 1 for job in e.jobs())
     finally:
         await e.stop()
@@ -669,5 +698,30 @@ async def test_tiktok_and_instagram_non_native_videos_transcode_and_send_inline(
                 "true",
             )
             assert "reply_markup" not in call.fields
+    finally:
+        await e.stop()
+
+
+async def test_a_stored_caption_image_telegram_rejects_is_rendered_and_uploaded_again(
+    tmp_path, media, x_screenshot_stub
+):
+    e = await start_e2e(tmp_path)
+    try:
+        e.tools.gd_dump(X_POST, "gd_twitter_video")
+        e.tools.gd_files(X_POST, {1: media.mp4_h264_aac})
+        await e.say(X_POST, message_id=60)
+        await e.idle()
+        # Telegram no longer accepts the stored file_id: the by-reference resend is refused with a 400.
+        e.server.fail("sendPhoto", 400, "Bad Request: wrong file identifier/HTTP URL specified")
+        await e.say(X_POST, message_id=61)
+        await e.server.wait_for(lambda: len(e.server.calls_of("sendPhoto")) == 3)
+        await e.idle()
+        first, rejected, again = e.server.calls_of("sendPhoto")
+        assert _uploads_screenshot(first) and not rejected.files and _uploads_screenshot(again)
+        assert rejected.fields["photo"] == first.reply["photo"][-1]["file_id"]
+        assert x_screenshot_stub == [X_POST.rsplit("/", 1)[-1]] * 2
+        assert [job["state"] for job in e.jobs()] == ["COMPLETED", "COMPLETED"]
+        second = e.jobs()[-1]
+        assert json.loads(second["result_message_ids"])[-1] == again.reply["message_id"]
     finally:
         await e.stop()

@@ -37,6 +37,7 @@ def test_migrations_apply_once(clock):
         "003_original_button_preferences.sql",
         "004_original_button_platforms.sql",
         "005_video_caps_and_post_text.sql",
+        "006_post_screenshots.sql",
     ]
     assert d.migrate() == []  # idempotent
     d.close()
@@ -54,7 +55,11 @@ def test_platform_button_preferences_preserve_the_old_x_choice_and_persist(tmp_p
             d.migrate()
         d._conn.execute("INSERT INTO original_button_preferences (owner_id, enabled) VALUES (1, 0)")
         d.set_delivery_mode(1, DeliveryMode.MEDIA)
-        assert d.migrate() == ["004_original_button_platforms.sql", "005_video_caps_and_post_text.sql"]
+        assert d.migrate() == [
+            "004_original_button_platforms.sql",
+            "005_video_caps_and_post_text.sql",
+            "006_post_screenshots.sql",
+        ]
         assert not d.original_button_enabled(1, Platform.X) and d.original_button_enabled(2, Platform.X)
         assert not d.original_button_enabled(1, Platform.INSTAGRAM)
         assert not d.original_button_enabled(1, Platform.TIKTOK)
@@ -105,7 +110,7 @@ def test_video_cap_migration_preserves_uncapped_cache_and_stores_the_new_renditi
             (*key, 1, '[{"position":0,"kind":"video","send_as":"video","file_id":"old-file"}]',
              iso(clock()), "9999-01-01T00:00:00.000000Z"),
         )  # fmt: skip
-        assert d.migrate() == ["005_video_caps_and_post_text.sql"]
+        assert d.migrate() == ["005_video_caps_and_post_text.sql", "006_post_screenshots.sql"]
         d.put_media_cache(newer, ttl_seconds=60)
         d.set_video_cap(1, cap)
     with closing(Database(path, clock=clock)) as d:
@@ -294,3 +299,31 @@ def test_preferences_default_and_update(db):
     db.set_delivery_mode(1, DeliveryMode.MEDIA)
     assert db.get_delivery_mode(1, DeliveryMode.ORIGINAL) is DeliveryMode.MEDIA
     assert db.get_delivery_mode(2, DeliveryMode.MEDIA) is DeliveryMode.MEDIA  # per owner
+
+
+def test_post_screenshot_file_ids_round_trip_expire_and_purge(db, clock):
+    from app.storage.db import CachedScreenshot
+
+    shot = CachedScreenshot("photo-file-id", "photo")
+    db.put_post_screenshot(Platform.X, "1700000000000000000", shot, ttl_seconds=60)
+    assert db.get_post_screenshot(Platform.X, "1700000000000000000") == shot
+    assert db.get_post_screenshot(Platform.X, "1700000000000000001") is None
+    assert db.get_post_screenshot(Platform.TIKTOK, "1700000000000000000") is None
+
+    db.put_post_screenshot(Platform.X, "1700000000000000000", CachedScreenshot("doc-id", "document"), ttl_seconds=60)
+    assert db.get_post_screenshot(Platform.X, "1700000000000000000") == CachedScreenshot("doc-id", "document")
+
+    clock.advance(seconds=61)
+    assert db.get_post_screenshot(Platform.X, "1700000000000000000") is None  # expired: never served
+    db.purge_expired()
+    with closing(db._conn.execute("SELECT COUNT(*) FROM post_screenshots")) as cur:
+        assert cur.fetchone()[0] == 0
+
+    db.put_post_screenshot(Platform.X, "1", shot, ttl_seconds=0)  # cache disabled
+    db.put_post_screenshot(Platform.X, "2", CachedScreenshot("x", "video"), ttl_seconds=60)  # not a caption image
+    db.put_post_screenshot(Platform.X, "3", CachedScreenshot("", "photo"), ttl_seconds=60)
+    assert all(db.get_post_screenshot(Platform.X, pid) is None for pid in ("1", "2", "3"))
+
+    db.put_post_screenshot(Platform.X, "4", shot, ttl_seconds=60)
+    db.delete_post_screenshot(Platform.X, "4")
+    assert db.get_post_screenshot(Platform.X, "4") is None

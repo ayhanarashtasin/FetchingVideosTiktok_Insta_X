@@ -79,7 +79,7 @@ from app.media.delivery_plan import (
 from app.media.probe import HASH_VIDEO_LIMIT
 from app.media.x_screenshot import capture_x_post
 from app.services.cleanup import WorkspaceManager
-from app.storage.db import CachedMediaItem, CachedPost, Database
+from app.storage.db import CachedMediaItem, CachedPost, CachedScreenshot, Database
 
 log = logging.getLogger(__name__)
 MAX_FLOOD_RETRIES = 2
@@ -679,12 +679,33 @@ class TelegramDeliverer:
                       error_type=type(exc).__name__)  # fmt: skip
             return None
 
-    async def deliver_post_screenshot(self, job: JobRecord, image: bytes) -> None:
-        """Send a prepared screenshot after confirmed X media without adding a source item."""
+    def cached_post_screenshot(self, job: JobRecord, post_id: str) -> CachedScreenshot | None:
+        """The caption image Telegram already holds for this post, if the file_id cache is enabled."""
+        if self._s.media_cache_ttl_seconds <= 0:
+            return None
+        return self._db.get_post_screenshot(job.platform, post_id)
+
+    def _next_batch_index(self, job_id: str) -> int:
+        rows = self._db.list_deliveries(job_id)
+        return rows[-1].batch_index + 1 if rows else 0
+
+    def _remember_screenshot(self, job: JobRecord, post_id: str, sent: Message) -> None:
+        ttl = self._s.media_cache_ttl_seconds
+        send_as = SendAs.PHOTO if sent.photo else SendAs.DOCUMENT
+        file_id = _extract_file_id(sent, send_as)
+        if ttl > 0 and file_id:
+            self._db.put_post_screenshot(
+                job.platform, post_id, CachedScreenshot(file_id, send_as.value), ttl_seconds=ttl
+            )
+
+    async def deliver_post_screenshot(self, job: JobRecord, image: bytes, *, post_id: str | None = None) -> None:
+        """Send a prepared screenshot after confirmed X media without adding a source item.
+
+        Once Telegram confirms it, its file_id is remembered for `post_id` so a repeat link for the same post resends
+        it by reference instead of rendering the embed again."""
         file = BufferedInputFile(image, filename="x-post.png")
         timeout = min(self._s.upload_timeout_seconds, 15)
-        rows = self._db.list_deliveries(job.id)
-        batch_index = rows[-1].batch_index + 1
+        batch_index = self._next_batch_index(job.id)
 
         async def send() -> Message:
             if len(image) <= self._s.photo_cap_bytes:
@@ -694,6 +715,7 @@ class TelegramDeliverer:
                     pass  # A very tall post may exceed Telegram's native photo dimension limits.
             return await self._bot.send_document(job.chat_id, file, request_timeout=timeout)
 
+        sent: Message | None = None
         try:
             sent = await self._with_flood_wait(send)
         except asyncio.CancelledError:
@@ -704,6 +726,38 @@ class TelegramDeliverer:
         else:
             result = StepResult.from_messages([sent] if sent.photo or sent.document else [], 1)
         self._db.record_delivery(job.id, batch_index, [], result.outcome, result.message_ids, result.code)
+        if sent is not None and result.outcome == "sent" and post_id:
+            self._remember_screenshot(job, post_id, sent)
+
+    async def deliver_cached_post_screenshot(self, job: JobRecord, shot: CachedScreenshot, *, post_id: str) -> bool:
+        """Resend a caption image Telegram already holds, exactly as it was first sent (photo or document).
+
+        Returns False only when Telegram definitely rejected the stored file_id, so nothing was sent: the entry is
+        evicted and the caller may render the post again. Any other outcome (sent, failed, or ambiguous after a
+        network error) is recorded like an upload and returns True, so the image is never sent twice."""
+        timeout = min(self._s.upload_timeout_seconds, 15)
+        batch_index = self._next_batch_index(job.id)
+
+        async def send() -> Message:
+            if shot.send_as == SendAs.PHOTO.value:
+                return await self._bot.send_photo(job.chat_id, shot.file_id, request_timeout=timeout)
+            return await self._bot.send_document(job.chat_id, shot.file_id, request_timeout=timeout)
+
+        try:
+            sent = await self._with_flood_wait(send)
+        except asyncio.CancelledError:
+            self._db.record_delivery(job.id, batch_index, [], "unknown", [], ErrorCode.CANCELLED)
+            raise
+        except TelegramBadRequest:
+            self._db.delete_post_screenshot(job.platform, post_id)
+            log_event(log, logging.INFO, "stored X screenshot file_id rejected; rendering again", job_id=job.id)
+            return False
+        except Exception as exc:
+            result = classify_send_error(exc)
+        else:
+            result = StepResult.from_messages([sent] if sent.photo or sent.document else [], 1)
+        self._db.record_delivery(job.id, batch_index, [], result.outcome, result.message_ids, result.code)
+        return True
 
     async def deliver_soundtrack(self, job: JobRecord, soundtrack: Soundtrack, workspace: Path) -> None:
         """Send an optional MP3 after a confirmed single photo, outside its source-item count."""

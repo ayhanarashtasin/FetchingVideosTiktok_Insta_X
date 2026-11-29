@@ -97,6 +97,14 @@ class CachedPost:
         )
 
 
+@dataclass(frozen=True)
+class CachedScreenshot:
+    """A post's caption image that Telegram already holds: resend it by `file_id`, the same way (photo/document)."""
+
+    file_id: str
+    send_as: str  # "photo" | "document"
+
+
 class Database:
     def __init__(self, path: Path | str, *, clock: Callable[[], datetime] = utcnow) -> None:
         self._path = str(path)
@@ -466,6 +474,8 @@ class Database:
             )
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("DELETE FROM media_cache WHERE expires_at <= ?", (now,))
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM post_screenshots WHERE expires_at <= ?", (now,))
             expired_keys = [k for k, (_entry, exp) in self._media_mem.items() if exp <= now]
             for k in expired_keys:
                 self._media_mem.pop(k, None)
@@ -575,6 +585,46 @@ class Database:
                     key,
                 )
             self._media_mem.pop(key, None)
+
+    # ------------------------------------------------------------------ caption image file_id cache
+    def get_post_screenshot(self, platform: Platform, post_id: str) -> CachedScreenshot | None:
+        now = iso(self._clock())
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT file_id, send_as FROM post_screenshots "
+                    "WHERE platform = ? AND post_id = ? AND expires_at > ?",
+                    (platform.value, post_id, now),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return None
+        if row is None or not row["file_id"] or row["send_as"] not in ("photo", "document"):
+            return None
+        return CachedScreenshot(file_id=str(row["file_id"]), send_as=str(row["send_as"]))
+
+    def put_post_screenshot(
+        self, platform: Platform, post_id: str, shot: CachedScreenshot, *, ttl_seconds: int
+    ) -> None:
+        if ttl_seconds <= 0 or not shot.file_id or shot.send_as not in ("photo", "document"):
+            return
+        now_dt = self._clock()
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO post_screenshots (platform, post_id, file_id, send_as, created_at, expires_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (
+                    platform.value,
+                    post_id,
+                    shot.file_id,
+                    shot.send_as,
+                    iso(now_dt),
+                    iso(now_dt + timedelta(seconds=ttl_seconds)),
+                ),
+            )
+
+    def delete_post_screenshot(self, platform: Platform, post_id: str) -> None:
+        with self._tx() as conn, contextlib.suppress(sqlite3.OperationalError):
+            conn.execute("DELETE FROM post_screenshots WHERE platform = ? AND post_id = ?", (platform.value, post_id))
 
     # ------------------------------------------------------------------ preferences
     def get_video_cap(self, owner_id: int) -> int | None:

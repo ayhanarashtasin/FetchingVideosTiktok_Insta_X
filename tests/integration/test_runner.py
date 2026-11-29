@@ -90,7 +90,7 @@ async def test_unused_x_screenshot_is_cancelled_before_workspace_cleanup(app, mo
         finally:
             workspace_at_stop.append(workspace.is_dir())
 
-    async def send(job, image):
+    async def send(job, image, **kwargs):
         screenshots_sent.append(image)
 
     monkeypatch.setattr(app.deliverer, "prepare_post_screenshot", prepare, raising=False)
