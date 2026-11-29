@@ -184,6 +184,23 @@ async def test_tiktok_video_url_that_is_really_a_photo_post_falls_back_to_galler
     assert world.fake.urls_requested("yt_dlp") and world.fake.urls_requested("gallery_dl")
 
 
+@pytest.mark.parametrize("source_num", [0, 1])
+async def test_tiktok_gallerydl_video_uses_the_extractor_file_number(world, source_num):
+    post = {"id": "7300000000000000000", "post_type": "video"}
+    item = {**post, "type": "video", "extension": "mp4", "num": source_num}
+    world.fake.yt_fails(TT_VIDEO, "ERROR: [TikTok] Unexpected response from webpage request")
+    world.fake.gd_dump(TT_VIDEO, [[2, post], [3, "https://cdn.example.invalid/clip.mp4", item]])
+    world.fake.gd_files(TT_VIDEO, {source_num: world.media.mp4_h264_aac})
+
+    manifest, result = await world.run(TT_VIDEO)
+
+    assert manifest.post_type is PostType.VIDEO and manifest.expected_count == 1
+    (asset,) = result.assets
+    assert (asset.kind, asset.position) == (ItemKind.VIDEO, 0)
+    assert asset.local_path.name == f"{source_num:03d}.mp4"
+    assert result.completeness == "complete" and result.omissions == []
+
+
 @pytest.mark.parametrize(
     ("stderr", "code"),
     [

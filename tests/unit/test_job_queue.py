@@ -104,6 +104,7 @@ class Probe:
         self.cancelled: list[str] = []
 
     async def run(self, handle: JobHandle) -> None:
+        self.db.transition(handle.job.id, JobState.RUNNING)
         self.started.append(handle.job.id)
         self.running += 1
         self.max_running = max(self.max_running, self.running)

@@ -9,7 +9,7 @@ from typing import Any
 import aiohttp
 
 from app.config import Settings
-from app.core.contracts import ExtractionRequest, ExtractionResult, PostManifest
+from app.core.contracts import ExtractionRequest, ExtractionResult, PostManifest, Soundtrack
 from app.core.deadline import Deadline
 from app.core.errors import BotError, ErrorCode
 from app.core.net_guard import tuned_socket_factory
@@ -83,6 +83,17 @@ class RemoteExtractionBackend:
             deadline,
         )
         return ExtractionResult.model_validate(data["result"])
+
+    async def fetch_soundtrack(
+        self, request: ExtractionRequest, workspace: Path, deadline: Deadline, *, max_bytes: int
+    ) -> Soundtrack | None:
+        data = await self._call(
+            "/v1/soundtrack",
+            {"request": request.model_dump(mode="json"), "workspace": str(workspace), "max_bytes": max_bytes},
+            deadline,
+        )
+        soundtrack = data.get("soundtrack")
+        return Soundtrack.model_validate(soundtrack) if soundtrack is not None else None
 
     async def health(self) -> bool:
         try:

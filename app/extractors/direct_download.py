@@ -30,6 +30,7 @@ import aiohttp
 from app.core.deadline import Deadline
 from app.core.errors import BotError, ErrorCode
 from app.core.net_guard import PinnedResolver, Resolver, is_ip_literal, tuned_socket_factory
+from app.core.retry import parse_retry_after
 
 DEFAULT_USER_AGENT = "Mozilla/5.0"
 MAX_REDIRECTS = 5
@@ -39,8 +40,24 @@ RANGE_MIN_PART_BYTES = 512 << 10  # 512 KiB minimum slice per parallel range con
 RANGE_CONCURRENCY = 6
 STREAM_CHUNK_BYTES = 256 << 10
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20})$", re.IGNORECASE)
 _BAD_CONTENT_TYPES = ("text/", "application/json", "application/xml", "application/xhtml")
+_ORIGIN_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie", "cookie2", "host"})
+
+
+def _first_download_error(group: BaseExceptionGroup) -> BaseException:
+    """Retain a rate limit even when another parallel range also failed."""
+    for error in group.exceptions:
+        if isinstance(error, BotError) and error.code is ErrorCode.RATE_LIMITED:
+            return error
+    typed, _ = group.split(BotError)
+    return (typed or group).exceptions[0]
+
+
+def _origin(url: str) -> tuple[str, str | None, int]:
+    parts = urlsplit(url)
+    port = parts.port
+    return parts.scheme, parts.hostname, port if port is not None else (443 if parts.scheme == "https" else 80)
 
 
 class DirectDownloadUnavailable(Exception):
@@ -204,6 +221,17 @@ class DirectMediaDownloader:
         if any(ctype.startswith(bad) for bad in _BAD_CONTENT_TYPES):
             raise DirectDownloadUnavailable(f"unexpected content-type: {ctype}")
 
+    @staticmethod
+    def _check_rate_limit(resp: aiohttp.ClientResponse) -> None:
+        if resp.status == 429:
+            resp.release()
+            raise BotError(
+                ErrorCode.RATE_LIMITED,
+                "CDN returned HTTP 429",
+                reason="http_429",
+                retry_after=parse_retry_after(resp.headers.get("Retry-After")),
+            )
+
     # ------------------------------------------------------------------ public
     async def download_many(
         self,
@@ -235,12 +263,8 @@ class DirectMediaDownloader:
                 async with asyncio.TaskGroup() as tg:
                     for target in targets:
                         tg.create_task(run_one(target))
-            except* BotError as eg:
-                raise eg.exceptions[0] from None
-            except* FileTooLargeDirect as eg:
-                raise eg.exceptions[0] from None
-            except* DirectDownloadUnavailable as eg:
-                raise eg.exceptions[0] from None
+            except* (BotError, FileTooLargeDirect, DirectDownloadUnavailable) as group:
+                raise _first_download_error(group) from None
         except BaseException:
             self._cleanup(created)
             raise
@@ -262,7 +286,7 @@ class DirectMediaDownloader:
         """
         try:
             async with asyncio.timeout(max(0.1, min(timeout, deadline.remaining()))):
-                _final, resp = await self._open_following_redirects(
+                _final, resp, _headers = await self._open_following_redirects(
                     url, headers or {}, deadline, range_header="bytes=0-0"
                 )
                 try:
@@ -294,8 +318,8 @@ class DirectMediaDownloader:
         deadline: Deadline,
         *,
         range_header: str | None,
-    ) -> tuple[str, aiohttp.ClientResponse]:
-        """GET `url`, manually validating up to MAX_REDIRECTS hops. Caller must close the response."""
+    ) -> tuple[str, aiohttp.ClientResponse, Mapping[str, str]]:
+        """Follow validated redirects and return the headers allowed for subsequent requests."""
         current = self._validate_url(url)
         seen: set[str] = set()
         session = self._get_session()
@@ -327,14 +351,20 @@ class DirectMediaDownloader:
             except (aiohttp.ClientError, TimeoutError, OSError) as exc:
                 deadline.check()
                 raise DirectDownloadUnavailable(type(exc).__name__) from None
+            self._check_rate_limit(resp)
             if resp.status in _REDIRECT_STATUSES:
                 location = resp.headers.get("Location")
                 resp.release()
                 if not location:
                     raise DirectDownloadUnavailable("redirect without location")
-                current = self._validate_url(urljoin(current, location))
+                target = self._validate_url(urljoin(current, location))
+                if _origin(current) != _origin(target):
+                    req_headers = {
+                        key: value for key, value in req_headers.items() if key.lower() not in _ORIGIN_HEADERS
+                    }
+                current = target
                 continue
-            return current, resp
+            return current, resp, req_headers
         raise DirectDownloadUnavailable("too many redirects")
 
     async def _download_one(
@@ -349,18 +379,18 @@ class DirectMediaDownloader:
         part = target.dest.with_name(f".dl_{target.dest.name}")
         part.unlink(missing_ok=True)
         try:
-            final_url, resp = await self._open_following_redirects(
+            final_url, resp, headers = await self._open_following_redirects(
                 target.url, target.headers, deadline, range_header=f"bytes=0-{RANGE_FIRST_BYTES - 1}"
             )
             try:
                 if resp.status == 416:
                     resp.release()
-                    final_url, resp = await self._open_following_redirects(
-                        final_url, target.headers, deadline, range_header=None
+                    final_url, resp, headers = await self._open_following_redirects(
+                        final_url, headers, deadline, range_header=None
                     )
                 if resp.status == 206:
                     await self._handle_partial(
-                        final_url, resp, target.headers, part, budget, deadline, max_file_bytes=max_file_bytes
+                        final_url, resp, headers, part, budget, deadline, max_file_bytes=max_file_bytes
                     )
                 elif resp.status == 200:
                     await self._stream_full(resp, part, budget, deadline, max_file_bytes=max_file_bytes)
@@ -431,11 +461,11 @@ class DirectMediaDownloader:
         max_file_bytes: int | None = None,
     ) -> None:
         self._check_content_type(resp)
-        match = _CONTENT_RANGE_RE.match(resp.headers.get("Content-Range") or "")
+        match = _CONTENT_RANGE_RE.fullmatch(resp.headers.get("Content-Range") or "")
         if not match:
             raise DirectDownloadUnavailable("missing or invalid content-range")
         start, end, total = int(match.group(1)), int(match.group(2)), int(match.group(3))
-        if start != 0 or end < 0 or total <= 0 or end >= total:
+        if start != 0 or end >= min(total, RANGE_FIRST_BYTES):
             raise DirectDownloadUnavailable("unexpected content-range bounds")
         if max_file_bytes is not None and total > max_file_bytes:
             raise FileTooLargeDirect(total)
@@ -486,13 +516,11 @@ class DirectMediaDownloader:
 
             async with asyncio.TaskGroup() as tg:
                 for r_start, r_end in ranges:
-                    tg.create_task(self._fetch_range(final_url, headers, fd, lock, r_start, r_end, deadline))
+                    tg.create_task(self._fetch_range(final_url, headers, fd, lock, r_start, r_end, total, deadline))
             if os.fstat(fd).st_size != total:
                 raise DirectDownloadUnavailable("assembled size mismatch")
-        except* DirectDownloadUnavailable as eg:
-            raise eg.exceptions[0] from None
-        except* BotError as eg:
-            raise eg.exceptions[0] from None
+        except* (DirectDownloadUnavailable, BotError) as group:
+            raise _first_download_error(group) from None
         finally:
             os.close(fd)
 
@@ -504,6 +532,7 @@ class DirectMediaDownloader:
         lock: threading.Lock,
         r_start: int,
         r_end: int,
+        total: int,
         deadline: Deadline,
     ) -> None:
         expected = r_end - r_start + 1
@@ -521,8 +550,12 @@ class DirectMediaDownloader:
                 proxy=self._proxy,
                 timeout=timeout,
             ) as resp:
+                self._check_rate_limit(resp)
                 if resp.status != 206:
                     raise DirectDownloadUnavailable(f"range request got {resp.status}")
+                actual = _CONTENT_RANGE_RE.fullmatch(resp.headers.get("Content-Range") or "")
+                if actual is None or tuple(map(int, actual.groups())) != (r_start, r_end, total):
+                    raise DirectDownloadUnavailable("range response did not match the requested bytes")
                 offset = r_start
                 async for chunk in resp.content.iter_chunked(STREAM_CHUNK_BYTES):
                     deadline.check()

@@ -285,13 +285,25 @@ def test_parse_tiktok_photo_mode_preserves_order_and_rejects_missing_or_unsafe_u
     assert parse_tiktok_rehydration(http_url, POST_ID, allow_http=False) is None
 
 
+def test_tiktok_only_reads_soundtrack_urls_when_the_source_has_exactly_one_photo():
+    image = {"imageURL": {"urlList": ["https://p16.tiktokcdn.com/photo.jpeg"]}}
+    payload = _photo_payload([image])
+    item = payload["__DEFAULT_SCOPE__"]["webapp.video-detail"]["itemInfo"]["itemStruct"]
+    track = "https://sf16.tiktokcdn.com/sound"
+    item["music"] = {"playUrl": {"urlList": ["https://[", "http://p16.tiktokcdn.com/a", track]}}
+    single = parse_tiktok_rehydration(payload, POST_ID)
+    assert single is not None and single.soundtrack_urls == (track,)
+    item["imagePost"]["images"].append(image)
+    carousel = parse_tiktok_rehydration(payload, POST_ID)
+    assert carousel is not None and carousel.soundtrack_urls == ()
+
+
 # ===================================================================================== Safety & identity checks
 @pytest.mark.parametrize(
     "payload",
     [
         _video_payload(post_id="7399999999999999999", play_addr="https://v16.tiktok.com/v.mp4"),
         _video_payload(post_id="", play_addr="https://v16.tiktok.com/v.mp4"),
-        _video_payload(status_code=10204, play_addr="https://v16.tiktok.com/v.mp4"),
         _video_payload(status_code=10222, play_addr="https://v16.tiktok.com/v.mp4"),
         _video_payload(status_code=True, play_addr="https://v16.tiktok.com/v.mp4"),
         _video_payload(private_item=True, play_addr="https://v16.tiktok.com/v.mp4"),
@@ -379,6 +391,35 @@ async def test_discover_tiktok_blocks_private_dns_via_pinned_resolver():
         await fast.aclose()
 
 
+@pytest.mark.parametrize(
+    ("http_status", "error_code", "reason", "retry_after"),
+    [
+        (429, ErrorCode.RATE_LIMITED, "http_429", 90),
+        (200, ErrorCode.ACCESS_RESTRICTED, "tiktok_post_unavailable", None),
+    ],
+)
+async def test_tiktok_metadata_rejection_does_not_try_another_extractor(
+    tmp_path, http_status, error_code, reason, retry_after
+):
+    async def blocked(_request: web.Request) -> web.Response:
+        if http_status == 429:
+            return web.Response(status=429, headers={"Retry-After": "90"})
+        return web.Response(text=_rehydration_html(_video_payload(status_code=10204)), content_type="text/html")
+
+    srv = await _LoopbackServer(blocked).start()
+    fast = _loopback_fast_api(srv.base_url)
+    fake = FakeToolRunner()
+    adapter = TikTokAdapter(ExtractionContext(ytdlp=YtDlpRunner(fake), gallerydl=GalleryDlRunner(fake), fast_api=fast))
+    try:
+        with pytest.raises(BotError) as exc:
+            await adapter.discover(_make_request(TT_VIDEO_URL), tmp_path, Deadline(15))
+        assert (exc.value.code, exc.value.reason, exc.value.retry_after) == (error_code, reason, retry_after)
+        assert fake.calls_to("yt_dlp") == [] and fake.calls_to("gallery_dl") == []
+    finally:
+        await fast.aclose()
+        await srv.stop()
+
+
 # ===================================================================================== TikTokAdapter integration
 async def test_tiktok_adapter_fast_video_downloads_directly_and_falls_back_on_403(tmp_path):
     video_bytes = b"\x00\x00\x00\x18ftypmp42" + b"A" * 4096
@@ -410,6 +451,8 @@ async def test_tiktok_adapter_fast_video_downloads_directly_and_falls_back_on_40
             )
         if request.path == "/clip.mp4":
             seen_video_headers.append(dict(request.headers))
+            if video_status["code"] == 429:
+                return web.Response(status=429, headers={"Retry-After": "75"})
             if video_status["code"] != 200:
                 return web.Response(status=video_status["code"], text="forbidden")
             return web.Response(status=200, body=video_bytes, headers={"Content-Type": "video/mp4"})
@@ -455,6 +498,15 @@ async def test_tiktok_adapter_fast_video_downloads_directly_and_falls_back_on_40
         yt_calls = fake.calls_to("yt_dlp")
         assert len(yt_calls) == 2  # discover (-J) + download (-f bytevc1_720p_1)
         assert all("custom_fast_720p-0" not in " ".join(c) for c in yt_calls)
+
+        # An explicit CDN rate limit is terminal for this attempt, unlike an expired URL.
+        video_status["code"] = 429
+        req3 = _make_request(TT_VIDEO_URL)
+        m3 = await adapter.discover(req3, ws, Deadline(15))
+        with pytest.raises(BotError) as exc:
+            await adapter.fetch(req3, m3, ws, Deadline(15))
+        assert (exc.value.code, exc.value.retry_after) == (ErrorCode.RATE_LIMITED, 75)
+        assert fake.calls_to("yt_dlp") == yt_calls and fake.calls_to("gallery_dl") == []
     finally:
         await fast.aclose()
         await dl.aclose()

@@ -30,6 +30,27 @@ def fake_bot_token() -> str:
     return "123456789" + ":" + "A" * 35
 
 
+@pytest.fixture(autouse=True)
+def no_live_x_embed(monkeypatch):
+    async def unavailable(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.services.telegram_sender.capture_x_post", unavailable)
+
+
+@pytest.fixture
+def x_screenshot_stub(no_live_x_embed, monkeypatch, media):
+    captured = []
+
+    async def capture(post_id, workspace, **kwargs):
+        assert workspace.is_dir()
+        captured.append(post_id)
+        return media.png.read_bytes()
+
+    monkeypatch.setattr("app.services.telegram_sender.capture_x_post", capture)
+    return captured
+
+
 @pytest.fixture
 def make_settings(tmp_path: Path) -> Callable[..., Settings]:
     def _make(**overrides: object) -> Settings:
@@ -65,6 +86,7 @@ class SyntheticMedia:
     mp4_hevc_aac: Path
     video_only_mp4: Path  # separate streams for the merge test
     audio_only_m4a: Path
+    audio_only_mp3: Path
     broken_jpg: Path
 
 
@@ -87,6 +109,7 @@ def media(tmp_path_factory: pytest.TempPathFactory) -> SyntheticMedia:
         mp4_hevc_aac=root / "v_hevc_aac.mp4",
         video_only_mp4=root / "video_only.mp4",
         audio_only_m4a=root / "audio_only.m4a",
+        audio_only_mp3=root / "audio_only.mp3",
         broken_jpg=root / "broken.jpg",
     )
     _ffmpeg("-f", "lavfi", "-i", "testsrc=size=320x240:rate=1", "-frames:v", "1", str(m.jpg))
@@ -178,6 +201,7 @@ def media(tmp_path_factory: pytest.TempPathFactory) -> SyntheticMedia:
     )
     _ffmpeg("-f", "lavfi", "-i", src, "-t", "1", *common_v, "-an", str(m.video_only_mp4))
     _ffmpeg("-f", "lavfi", "-i", tone, "-t", "1", "-c:a", "aac", str(m.audio_only_m4a))
+    _ffmpeg("-f", "lavfi", "-i", tone, "-t", "1", "-c:a", "libmp3lame", str(m.audio_only_mp3))
     m.broken_jpg.write_bytes(b"<html><body>429 Too Many Requests</body></html>")
     return m
 

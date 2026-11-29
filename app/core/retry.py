@@ -9,10 +9,30 @@ swallowed.
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 
 from app.core.errors import BotError
+
+
+def parse_retry_after(header: str | None) -> float | None:
+    """Parse an HTTP Retry-After delay in seconds or as an HTTP date."""
+    if header is None:
+        return None
+    value = header.strip()
+    if value.isascii() and value.isdecimal():
+        seconds = float(value)
+        return seconds if math.isfinite(seconds) else None
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (ValueError, OverflowError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
 
 
 def backoff_delay(

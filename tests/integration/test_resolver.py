@@ -117,6 +117,21 @@ async def test_short_link_resolves_to_the_exact_post_and_keeps_the_original(make
     assert srv.hits == [("vm.tiktok.com", "/ZMabcdEfg/")]
 
 
+@pytest.mark.parametrize("kind", ["video", "photo"])
+async def test_tiktok_share_redirect_can_omit_the_username(make, kind):
+    short = "https://vt.tiktok.com/ZSabcdEfg/"
+    post_id = "7300000000000000000"
+    target = f"https://www.tiktok.com/@/{kind}/{post_id}"
+    srv, resolver = await make({("vt.tiktok.com", "/ZSabcdEfg/"): (302, f"{target}/?share_item_id={post_id}")})
+
+    post = await resolver.resolve(validate_url(short), dl())
+
+    assert post.kind is UrlKind.POST and post.post_hint == kind
+    assert post.post_id == post_id and post.username is None
+    assert post.extraction_url == target and post.original_url == short
+    assert srv.hits == [("vt.tiktok.com", "/ZSabcdEfg/")]
+
+
 async def test_multi_hop_chain_with_relative_location(make):
     srv, r = await make(
         {

@@ -5,8 +5,7 @@ TikTok posts while preserving strict single-post identity verification:
 * every response must match the exact requested `tweet_id` / `post_id`;
 * retweets and quoted-tweet media are never returned (only direct attachments of the linked post);
 * uses a pooled, SSRF-safe `aiohttp` session (`PinnedResolver` or configured `egress_proxy_url`);
-* any error, challenge, private item, or ambiguity returns `None` so the caller falls back cleanly
-  to `gallery-dl` / `yt-dlp`.
+* metadata misses return `None` for the normal fallback; explicit TikTok blocks stop extraction.
 """
 
 from __future__ import annotations
@@ -24,8 +23,9 @@ import aiohttp
 
 from app.core.contracts import FormatDescriptor, ItemKind
 from app.core.deadline import Deadline
-from app.core.errors import BotError
+from app.core.errors import BotError, ErrorCode
 from app.core.net_guard import PinnedResolver, Resolver, host_matches, is_ip_literal, tuned_socket_factory
+from app.core.retry import parse_retry_after
 from app.extractors.ytdlp_runner import YtFormatSource, parse_cookie_header
 
 log = logging.getLogger(__name__)
@@ -94,6 +94,7 @@ class FastTikTokResult:
     height: int | None = None
     duration: float | None = None
     photos: list[FastMediaItem] = field(default_factory=list)
+    soundtrack_urls: tuple[str, ...] = ()
 
 
 def syndication_token(tweet_id: str) -> str:
@@ -459,6 +460,21 @@ def _extract_url_list(val: Any) -> list[str]:
     return []
 
 
+def tiktok_soundtrack_urls(music: Any, *, allow_http: bool = False) -> tuple[str, ...]:
+    if not isinstance(music, dict):
+        return ()
+    urls: list[str] = []
+    for url in dict.fromkeys(_extract_url_list(music.get("playUrl"))):
+        try:
+            if _url_allowed(url, allow_http=allow_http) and (allow_http or urlsplit(url).port in (None, 443)):
+                urls.append(url)
+        except ValueError:
+            continue  # Malformed optional music metadata must not break photo discovery.
+        if len(urls) == 2:
+            break
+    return tuple(urls)
+
+
 def _tiktok_redirect_allowed(url: str, *, allow_http: bool, allowed_local_host: str | None = None) -> bool:
     if not _url_allowed(url, allow_http=allow_http):
         return False
@@ -491,6 +507,9 @@ def parse_tiktok_rehydration(
     if not isinstance(detail, dict):
         return None
     status_code = detail.get("statusCode")
+    if status_code == 10204:
+        # TikTok says this particular post is unavailable to this requester. That is not a global rate limit.
+        raise BotError(ErrorCode.ACCESS_RESTRICTED, "TikTok post status 10204", reason="tiktok_post_unavailable")
     if isinstance(status_code, bool) or (status_code is not None and status_code != 0):
         return None  # deleted, private, geo-blocked, or unavailable -> let yt-dlp/gallery-dl classify
     item_info = detail.get("itemInfo")
@@ -538,7 +557,14 @@ def parse_tiktok_rehydration(
                     height=_int_like(img.get("imageHeight")),
                 )
             )
-        return FastTikTokResult(post_id=post_id, is_photo=True, photos=photos)
+        return FastTikTokResult(
+            post_id=post_id,
+            is_photo=True,
+            photos=photos,
+            soundtrack_urls=tiktok_soundtrack_urls(item.get("music"), allow_http=allow_http)
+            if len(raw_images) == 1
+            else (),
+        )
 
     video = item.get("video")
     if not isinstance(video, dict):
@@ -753,7 +779,7 @@ class FastApiClient:
         return None
 
     async def discover_tiktok(self, post_id: str, deadline: Deadline) -> FastTikTokResult | None:
-        """Fetch TikTok web rehydration JSON in one GET; return `None` to fall back to yt-dlp/gallery-dl."""
+        """Fetch TikTok web JSON; return `None` for a metadata miss or propagate a rate limit."""
         if not _TIKTOK_POST_ID_RE.fullmatch(post_id):
             return None
         current = f"{self._tiktok_base}/@i/video/{post_id}"
@@ -792,6 +818,13 @@ class FastApiClient:
                         seen.add(next_url)
                         current = next_url
                         continue
+                    if resp.status == 429:
+                        raise BotError(
+                            ErrorCode.RATE_LIMITED,
+                            "TikTok metadata returned HTTP 429",
+                            reason="http_429",
+                            retry_after=parse_retry_after(resp.headers.get("Retry-After")),
+                        )
                     if resp.status != 200:
                         return None
                     buf = bytearray()

@@ -149,6 +149,21 @@ def create_app(
             hand_back(ws)
         return {"result": result.model_dump(mode="json")}
 
+    async def soundtrack(body: dict[str, Any]) -> dict[str, Any]:
+        request = checked_request(body)
+        ws = workspace_of(body)
+        max_bytes = body.get("max_bytes")
+        if type(max_bytes) is not int or max_bytes <= 0:
+            raise BotError(ErrorCode.INVALID_URL, "invalid soundtrack byte budget", reason="bad_request")
+        fetch_audio = getattr(backend, "fetch_soundtrack", None)
+        if fetch_audio is None:
+            return {"soundtrack": None}
+        try:
+            track = await fetch_audio(request, ws, budget_of(body), max_bytes=max_bytes)
+        finally:
+            hand_back(ws)
+        return {"soundtrack": track.model_dump(mode="json") if track is not None else None}
+
     async def live(_: web.Request) -> web.Response:
         return web.json_response({"ok": True})
 
@@ -170,9 +185,13 @@ def create_app(
     async def post_fetch(r: web.Request) -> web.Response:
         return await guarded(fetch, r)
 
+    async def post_soundtrack(r: web.Request) -> web.Response:
+        return await guarded(soundtrack, r)
+
     app.router.add_post("/v1/resolve", post_resolve)
     app.router.add_post("/v1/discover", post_discover)
     app.router.add_post("/v1/fetch", post_fetch)
+    app.router.add_post("/v1/soundtrack", post_soundtrack)
     return app
 
 

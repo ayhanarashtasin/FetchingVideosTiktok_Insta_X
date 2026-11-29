@@ -25,7 +25,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.methods import GetMe, SendVideo
+from aiogram.methods import GetMe, SendMediaGroup, SendVideo
 from aiogram.types import Video
 
 from app.core.contracts import (
@@ -36,9 +36,10 @@ from app.core.contracts import (
     MediaAsset,
 )
 from app.core.errors import ErrorCode
+from app.extractors.base import DirectUrlItem
 from app.services.cleanup import WorkspaceManager
 from app.services.telegram_sender import FdInputFile, TelegramDeliverer, classify_send_error
-from app.storage.db import Database
+from app.storage.db import CachedMediaItem, CachedPost, Database
 from tests.fakes import OWNER, FakeSession, build_test_settings, make_bot
 from tests.helpers import make_job
 
@@ -48,12 +49,12 @@ M = GetMe()  # any TelegramMethod works as the "method" of an aiogram exception
 
 
 class Env:
-    def __init__(self, tmp_path: Path, mode: DeliveryMode = DeliveryMode.MEDIA, **settings) -> None:
+    def __init__(self, tmp_path: Path, mode: DeliveryMode = DeliveryMode.MEDIA, *, url=URL, **settings) -> None:
         self.settings = build_test_settings(tmp_path, **settings)
         self.db = Database(":memory:")
         self.db.migrate()
         self.ws_mgr = WorkspaceManager(tmp_path / "jobs", orphan_ttl=timedelta(minutes=30))
-        job, req, _ = make_job(self.db, owner_id=OWNER, message_id=42, url=URL, mode=mode)
+        job, req, _ = make_job(self.db, owner_id=OWNER, message_id=42, url=url, mode=mode)
         self.db.reserve_job(job, max_active_per_user=1)
         self.job, self.req = job, req
         self.ws = self.ws_mgr.create(job.id)
@@ -112,16 +113,51 @@ def fail_n(session: FakeSession, exc_factory, *, times=1, only="SendPhoto"):
     session.fail = rule
 
 
+@pytest.mark.parametrize("route", ["upload", "url", "cache"])
+async def test_incomplete_album_receipt_is_unknown_and_is_never_replayed(env, monkeypatch, route):
+    original = env.session.make_request
+
+    async def short_receipt(bot, method, timeout=None):
+        messages = await original(bot, method, timeout)
+        assert isinstance(method, SendMediaGroup)
+        return messages[:1]
+
+    monkeypatch.setattr(env.session, "make_request", short_receipt)
+    if route == "upload":
+        env.add()
+        env.add(ItemKind.VIDEO)
+        outcome = await env.deliver()
+    elif route == "url":
+        outcome = await env.deliverer.deliver_direct_urls(
+            env.job,
+            [DirectUrlItem(i, kind, f"https://example.invalid/{i}") for i, kind in enumerate(ItemKind)],
+        )
+    else:
+        post = CachedPost(
+            platform=env.job.platform,
+            post_id="ABCdef12345",
+            delivery_mode=DeliveryMode.MEDIA,
+            expected_count=2,
+            items=[CachedMediaItem(i, kind, kind.value, f"id-{i}") for i, kind in enumerate(ItemKind)],
+        )
+        outcome = await env.deliverer.deliver_cached(env.job, post)
+
+    assert outcome is not None and outcome.confirmed_positions == [] and outcome.unknown_positions == [0, 1]
+    assert env.methods() == ["SendMediaGroup"]
+    (receipt,) = env.db.list_deliveries(env.job.id)
+    assert receipt.outcome == "unknown" and receipt.error_code == ErrorCode.DELIVERY_UNKNOWN
+    assert env.deliverer.take_confirmed_cache_items(env.job.id) is None
+
+
 # ===================================================================================== single items
-async def test_single_photo_native_with_exact_url_caption_reply_button_and_exact_bytes(env):  # AT03 / AT14
+async def test_instagram_photo_is_native_with_the_exact_url_and_bytes_without_a_button(env):  # AT03 / AT14
     a = env.add(data=b"\xff\xd8JPEGDATA" * 50)
     out = await env.deliver()
     (call,) = env.session.calls
     assert type(call).__name__ == "SendPhoto" and call.chat_id == OWNER
-    assert call.caption == f"{CLEAN_URL}\n1080p"  # query stripped + resolution, no extra words
+    assert call.caption == CLEAN_URL
     assert call.reply_parameters.message_id == 42 and call.reply_parameters.allow_sending_without_reply
-    (button,) = [b for row in call.reply_markup.inline_keyboard for b in row]
-    assert button.text == "Original files" and button.callback_data == f"orig:{env.job.id}"
+    assert call.reply_markup is None
     assert env.session.uploads == [("instagram_01.jpg", a.local_path.read_bytes())]  # byte-exact stream
     assert (
         out.confirmed_positions == [0]
@@ -137,7 +173,21 @@ async def test_single_video_is_sent_natively_and_streamable(env):  # AT01 / AT04
     (call,) = env.session.calls
     assert type(call).__name__ == "SendVideo"
     assert (call.width, call.height, call.duration, call.supports_streaming) == (1080, 1350, 8, True)
-    assert call.caption == f"{CLEAN_URL}\n1080p" and call.reply_markup is None  # no Original files button for videos
+    assert call.caption == CLEAN_URL and call.reply_markup is None  # no Original files button for videos
+
+
+async def test_video_cap_cannot_be_bypassed_by_a_url_or_cached_file(env):
+    cap = 5_000_000
+    capped_job = env.job.model_copy(update={"video_cap_bytes": cap})
+    candidates = [DirectUrlItem(0, ItemKind.VIDEO, "https://cdn.example.invalid/video", size_bytes=cap)]
+    assert await env.deliverer.deliver_direct_urls(capped_job, candidates) is None
+    for size in (None, cap + 1):
+        cached = CachedPost(
+            capped_job.platform, "ABCdef12345", DeliveryMode.MEDIA, 1,
+            [CachedMediaItem(0, ItemKind.VIDEO, "video", "some-id", size_bytes=size)],
+        )  # fmt: skip
+        assert await env.deliverer.deliver_cached(capped_job, cached) is None
+    assert not env.session.calls
 
 
 @pytest.fixture
@@ -218,14 +268,14 @@ async def test_original_mode_sends_documents_without_the_button(tmp_path):  # AT
 
 
 # ===================================================================================== albums
-async def test_album_is_one_media_group_with_a_caption_on_the_first_item_and_a_closing_link_message(env):  # AT05
+async def test_instagram_album_is_one_group_with_one_caption_and_no_original_files_action(env):  # AT05
     for _ in range(3):
         env.add()
     out = await env.deliver()
     assert env.methods() == ["SendMediaGroup"]
     (group,) = env.session.calls
     assert [type(m).__name__ for m in group.media] == ["InputMediaPhoto"] * 3
-    assert [m.caption for m in group.media] == [f"{CLEAN_URL}\n1080p\nOriginal files: /orig_{env.job.id}", None, None]
+    assert [m.caption for m in group.media] == [CLEAN_URL, None, None]
     assert getattr(group, "reply_markup", None) is None  # media groups cannot hold a keyboard
     assert group.reply_parameters.message_id == 42
     assert out.confirmed_positions == [0, 1, 2] and len(out.telegram_message_ids) == 3  # 3 media, no extra message
@@ -250,13 +300,51 @@ async def test_eleven_photos_are_ten_in_a_group_then_one_single_then_the_link(en
     out = await env.deliver()
     assert env.methods() == ["SendMediaGroup", "SendPhoto", "SendMessage"]
     assert len(env.session.calls[0].media) == 10
-    assert env.session.calls[1].caption == f"{CLEAN_URL}\n1080p"  # every batch is captioned
-    assert env.session.calls[1].reply_markup is None  # the button lives on the final link message
+    assert env.session.calls[1].caption == CLEAN_URL  # every batch is captioned
+    assert env.session.calls[1].reply_markup is None
     assert env.session.calls[1].reply_parameters is None  # only the FIRST send replies to the request
     assert out.confirmed_positions == list(range(11))
     rows = env.db.list_deliveries(env.job.id)
     assert [(r.batch_index, len(r.positions), r.outcome) for r in rows] == [(0, 10, "sent"), (1, 1, "sent")]
     assert env.db.get_job(env.job.id).delivered_count == 11
+
+
+@pytest.mark.parametrize(("route", "count"), [("upload", 12), ("cache", 12), ("url", 3)])
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_tiktok_carousel_has_only_the_final_link_with_its_button_preference(tmp_path, route, count, enabled):
+    url = "https://www.tiktok.com/@user/photo/7300000000000000000"
+    e = Env(tmp_path, url=f"{url}?tracking=1")
+    widths = [1290, *([1440] * (count - 1))]
+    try:
+        e.db.set_original_button_enabled(e.job.owner_id, e.job.platform, enabled)
+        if route == "upload":
+            for width in widths:
+                e.add(width=width, height=1920)
+            out = await e.deliver()
+        elif route == "cache":
+            items = [CachedMediaItem(i, ItemKind.PHOTO, "photo", f"id-{i}", w, 1920) for i, w in enumerate(widths)]
+            out = await e.deliverer.deliver_cached(
+                e.job, CachedPost(e.job.platform, "7300000000000000000", DeliveryMode.MEDIA, count, items)
+            )
+        else:
+            out = await e.deliverer.deliver_direct_urls(
+                e.job,
+                [DirectUrlItem(i, ItemKind.PHOTO, f"https://cdn.example.invalid/{i}", w, 1920)
+                 for i, w in enumerate(widths)],
+            )  # fmt: skip
+        assert out.confirmed_positions == list(range(count))
+        assert e.methods() == ["SendMediaGroup"] * (2 if count == 12 else 1) + ["SendMessage"]
+        for group in e.session.of("SendMediaGroup"):
+            assert all(item.caption is None for item in group.media)
+        (closing,) = e.session.of("SendMessage")
+        assert closing.text == url
+        if enabled:
+            (button,) = closing.reply_markup.inline_keyboard[0]
+            assert button.callback_data == f"orig:{e.job.id}"
+        else:
+            assert closing.reply_markup is None
+    finally:
+        e.db.close()
 
 
 async def test_original_mode_albums_are_document_groups(tmp_path):
@@ -279,7 +367,7 @@ async def test_a_long_url_is_never_truncated_it_gets_its_own_message(env):
     await env.deliver()
     photo, link = env.session.calls
     assert photo.caption is None
-    assert link.text == f"{long_url}\n1080p"
+    assert link.text == long_url
 
 
 # ===================================================================================== partial / rejected

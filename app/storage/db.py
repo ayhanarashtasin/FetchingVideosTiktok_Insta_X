@@ -14,7 +14,7 @@ import os
 import sqlite3
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -78,6 +78,7 @@ class CachedMediaItem:
     width: int | None = None
     height: int | None = None
     duration_seconds: float | None = None
+    size_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,13 @@ class CachedPost:
     delivery_mode: DeliveryMode
     expected_count: int | None
     items: list[CachedMediaItem]
+    video_cap_bytes: int | None = None
+
+    def fits_video_cap(self, cap: int | None) -> bool:
+        return cap is None or all(
+            item.kind is not ItemKind.VIDEO or (type(item.size_bytes) is int and 0 < item.size_bytes <= cap)
+            for item in self.items
+        )
 
 
 class Database:
@@ -94,7 +102,7 @@ class Database:
         self._path = str(path)
         self._clock = clock
         self._lock = threading.RLock()
-        self._media_mem: OrderedDict[tuple[str, str, str], tuple[CachedPost, str]] = OrderedDict()
+        self._media_mem: OrderedDict[tuple[str, str, str, int], tuple[CachedPost, str]] = OrderedDict()
         if self._path != ":memory:":
             parent = Path(self._path).parent
             parent.mkdir(parents=True, exist_ok=True)
@@ -187,6 +195,7 @@ class Database:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             expires_at=row["expires_at"],
+            video_cap_bytes=row["video_cap_bytes"],
         )
 
     def new_job_record(
@@ -202,6 +211,7 @@ class Database:
         ttl_hours: int,
         request_key: str = "",
         parent_job_id: str | None = None,
+        video_cap_bytes: int | None = None,
     ) -> JobRecord:
         now = self._clock()
         return JobRecord(
@@ -218,6 +228,7 @@ class Database:
             created_at=iso(now),
             updated_at=iso(now),
             expires_at=iso(now + timedelta(hours=ttl_hours)),
+            video_cap_bytes=video_cap_bytes,
         )
 
     def reserve_job(self, job: JobRecord, *, max_active_per_user: int) -> ReserveOutcome:
@@ -226,48 +237,88 @@ class Database:
         The unique key makes a repeated Telegram event (same chat, message, mode and request key)
         a no-op instead of a second job.
         """
+        return self._reserve_jobs((job,), max_active_per_user=max_active_per_user)
+
+    def has_batch(self, job: JobRecord) -> bool:
+        """Check the originating Telegram message, independent of later delivery-mode changes."""
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT 1 FROM jobs WHERE chat_id = ? AND origin_message_id = ? "
+                "AND request_key GLOB 'batch:*' AND parent_job_id IS NULL LIMIT 1",
+                (job.chat_id, job.origin_message_id),
+            ).fetchone()
+        return existing is not None
+
+    def reserve_batch(self, jobs: Sequence[JobRecord]) -> ReserveOutcome:
+        """Reserve all jobs from one message together; only an idle owner can start a batch."""
+        return self._reserve_jobs(jobs, max_active_per_user=1, batch=True)
+
+    def _reserve_jobs(
+        self, jobs: Sequence[JobRecord], *, max_active_per_user: int, batch: bool = False
+    ) -> ReserveOutcome:
+        first = jobs[0]
         placeholders = ",".join("?" for _ in ACTIVE_STATES)
         with self._tx() as conn:
-            dup = conn.execute(
-                "SELECT 1 FROM jobs WHERE chat_id = ? AND origin_message_id = ? "
-                "AND delivery_mode = ? AND request_key = ?",
-                (job.chat_id, job.origin_message_id, job.delivery_mode.value, job.request_key),
-            ).fetchone()
-            if dup:
+            if batch:
+                duplicate = self.has_batch(first)
+            else:
+                existing = conn.execute(
+                    "SELECT 1 FROM jobs WHERE chat_id = ? AND origin_message_id = ? "
+                    "AND delivery_mode = ? AND request_key = ?",
+                    (first.chat_id, first.origin_message_id, first.delivery_mode.value, first.request_key),
+                ).fetchone()
+                duplicate = existing is not None
+            if duplicate:
                 return ReserveOutcome.DUPLICATE
             (active,) = conn.execute(
                 f"SELECT COUNT(*) FROM jobs WHERE owner_id = ? AND state IN ({placeholders})",
-                (job.owner_id, *[s.value for s in ACTIVE_STATES]),
+                (first.owner_id, *[s.value for s in ACTIVE_STATES]),
             ).fetchone()
             if active >= max_active_per_user:
                 return ReserveOutcome.USER_BUSY
-            conn.execute(
+            conn.executemany(
                 "INSERT INTO jobs (id, owner_id, chat_id, origin_message_id, original_url, platform, "
                 "delivery_mode, state, request_key, expected_count, delivered_count, result_message_ids, "
-                "error_code, parent_job_id, status_message_id, created_at, updated_at, expires_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "error_code, parent_job_id, status_message_id, created_at, updated_at, expires_at, video_cap_bytes) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
-                    job.id,
-                    job.owner_id,
-                    job.chat_id,
-                    job.origin_message_id,
-                    job.original_url,
-                    job.platform.value,
-                    job.delivery_mode.value,
-                    job.state.value,
-                    job.request_key,
-                    job.expected_count,
-                    job.delivered_count,
-                    json.dumps(job.result_message_ids),
-                    job.error_code,
-                    job.parent_job_id,
-                    job.status_message_id,
-                    job.created_at,
-                    job.updated_at,
-                    job.expires_at,
+                    (
+                        job.id,
+                        job.owner_id,
+                        job.chat_id,
+                        job.origin_message_id,
+                        job.original_url,
+                        job.platform.value,
+                        job.delivery_mode.value,
+                        job.state.value,
+                        job.request_key,
+                        job.expected_count,
+                        job.delivered_count,
+                        json.dumps(job.result_message_ids),
+                        job.error_code,
+                        job.parent_job_id,
+                        job.status_message_id,
+                        job.created_at,
+                        job.updated_at,
+                        job.expires_at,
+                        job.video_cap_bytes,
+                    )
+                    for job in jobs
                 ),
             )
         return ReserveOutcome.ACCEPTED
+
+    def cancel_queued_jobs(self, job_ids: Sequence[str]) -> None:
+        if not job_ids:
+            return
+        now = iso(self._clock())
+        with self._tx() as conn:
+            updated = conn.executemany(
+                "UPDATE jobs SET state = ?, updated_at = ? WHERE id = ? AND state = ?",
+                ((JobState.CANCELLED.value, now, job_id, JobState.QUEUED.value) for job_id in job_ids),
+            )
+            if updated.rowcount != len(job_ids):
+                raise IllegalTransitionError("one or more jobs are no longer queued")
 
     def get_job(self, job_id: str) -> JobRecord | None:
         with self._lock:
@@ -421,8 +472,10 @@ class Database:
         return PurgeResult(jobs=cur.rowcount, deliveries=deliveries)
 
     # ------------------------------------------------------------------ media file_id cache
-    def get_media_cache(self, platform: Platform, post_id: str, delivery_mode: DeliveryMode) -> CachedPost | None:
-        key = (platform.value, post_id, delivery_mode.value)
+    def get_media_cache(
+        self, platform: Platform, post_id: str, delivery_mode: DeliveryMode, video_cap_bytes: int | None = None
+    ) -> CachedPost | None:
+        key = (platform.value, post_id, delivery_mode.value, video_cap_bytes or 0)
         now = iso(self._clock())
         with self._lock:
             mem = self._media_mem.get(key)
@@ -435,7 +488,8 @@ class Database:
             try:
                 row = self._conn.execute(
                     "SELECT expected_count, items_json, expires_at FROM media_cache "
-                    "WHERE platform = ? AND post_id = ? AND delivery_mode = ? AND expires_at > ?",
+                    "WHERE platform = ? AND post_id = ? AND delivery_mode = ? AND video_cap_bytes = ? "
+                    "AND expires_at > ?",
                     (*key, now),
                 ).fetchone()
             except sqlite3.OperationalError:
@@ -453,6 +507,7 @@ class Database:
                         width=i.get("width"),
                         height=i.get("height"),
                         duration_seconds=i.get("duration_seconds"),
+                        size_bytes=i.get("size_bytes"),
                     )
                     for i in raw_items
                 ]
@@ -466,6 +521,7 @@ class Database:
                 delivery_mode=delivery_mode,
                 expected_count=row["expected_count"],
                 items=items,
+                video_cap_bytes=video_cap_bytes,
             )
             self._media_mem[key] = (entry, row["expires_at"])
             self._media_mem.move_to_end(key)
@@ -489,16 +545,17 @@ class Database:
                     "width": i.width,
                     "height": i.height,
                     "duration_seconds": i.duration_seconds,
+                    "size_bytes": i.size_bytes,
                 }
                 for i in entry.items
             ]
         )
-        key = (entry.platform.value, entry.post_id, entry.delivery_mode.value)
+        key = (entry.platform.value, entry.post_id, entry.delivery_mode.value, entry.video_cap_bytes or 0)
         with self._tx() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO media_cache "
-                "(platform, post_id, delivery_mode, expected_count, items_json, created_at, expires_at) "
-                "VALUES (?,?,?,?,?,?,?)",
+                "(platform, post_id, delivery_mode, video_cap_bytes, expected_count, items_json, "
+                "created_at, expires_at) VALUES (?,?,?,?,?,?,?,?)",
                 (*key, entry.expected_count, payload, now, expires_at),
             )
             self._media_mem[key] = (entry, expires_at)
@@ -506,17 +563,38 @@ class Database:
             while len(self._media_mem) > MEDIA_CACHE_MEM_LIMIT:
                 self._media_mem.popitem(last=False)
 
-    def delete_media_cache(self, platform: Platform, post_id: str, delivery_mode: DeliveryMode) -> None:
-        key = (platform.value, post_id, delivery_mode.value)
+    def delete_media_cache(
+        self, platform: Platform, post_id: str, delivery_mode: DeliveryMode, video_cap_bytes: int | None = None
+    ) -> None:
+        key = (platform.value, post_id, delivery_mode.value, video_cap_bytes or 0)
         with self._tx() as conn:
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute(
-                    "DELETE FROM media_cache WHERE platform = ? AND post_id = ? AND delivery_mode = ?",
+                    "DELETE FROM media_cache "
+                    "WHERE platform = ? AND post_id = ? AND delivery_mode = ? AND video_cap_bytes = ?",
                     key,
                 )
             self._media_mem.pop(key, None)
 
     # ------------------------------------------------------------------ preferences
+    def get_video_cap(self, owner_id: int) -> int | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT max_bytes FROM video_cap_preferences WHERE owner_id = ?", (owner_id,)
+            ).fetchone()
+        return row["max_bytes"] if row else None
+
+    def set_video_cap(self, owner_id: int, max_bytes: int | None) -> None:
+        with self._tx() as conn:
+            if max_bytes is None:
+                conn.execute("DELETE FROM video_cap_preferences WHERE owner_id = ?", (owner_id,))
+            else:
+                conn.execute(
+                    "INSERT INTO video_cap_preferences (owner_id, max_bytes) VALUES (?, ?) "
+                    "ON CONFLICT(owner_id) DO UPDATE SET max_bytes = excluded.max_bytes",
+                    (owner_id, max_bytes),
+                )
+
     def get_delivery_mode(self, owner_id: int, default: DeliveryMode) -> DeliveryMode:
         with self._lock:
             row = self._conn.execute("SELECT delivery_mode FROM preferences WHERE owner_id = ?", (owner_id,)).fetchone()
@@ -528,4 +606,20 @@ class Database:
                 "INSERT INTO preferences (owner_id, delivery_mode) VALUES (?, ?) "
                 "ON CONFLICT(owner_id) DO UPDATE SET delivery_mode = excluded.delivery_mode",
                 (owner_id, mode.value),
+            )
+
+    def original_button_enabled(self, owner_id: int, platform: Platform) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT enabled FROM original_button_preferences WHERE owner_id = ? AND platform = ?",
+                (owner_id, platform.value),
+            ).fetchone()
+        return (platform is Platform.X) if row is None else bool(row["enabled"])
+
+    def set_original_button_enabled(self, owner_id: int, platform: Platform, enabled: bool) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO original_button_preferences (owner_id, platform, enabled) VALUES (?, ?, ?) "
+                "ON CONFLICT(owner_id, platform) DO UPDATE SET enabled = excluded.enabled",
+                (owner_id, platform.value, int(enabled)),
             )

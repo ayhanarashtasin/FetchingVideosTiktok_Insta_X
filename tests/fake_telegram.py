@@ -11,6 +11,7 @@ Error injection: `server.fail(method, status, description, retry_after=None, tim
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from collections import defaultdict, deque
@@ -198,14 +199,27 @@ class FakeTelegramServer:
             # Real Telegram re-compresses native photos to <= 1280 px; model a typical result.
             sizes = [{"file_id": "a", "file_unique_id": "a", "width": 1280, "height": 720, "file_size": 90_000}]
             return self._message(chat_id, photo=sizes, **_caption(call))
+        if method == "sendAudio":
+            name, data = next(iter(call.files.values()), ("audio.mp3", b""))
+            audio = {
+                "file_id": "audio-file-id",
+                "file_unique_id": "audio",
+                "file_name": name,
+                "file_size": len(data),
+                "duration": int(call.fields.get("duration", 0)),
+            }
+            return self._message(chat_id, audio=audio, **_caption(call))
         if method == "sendDocument":
             name, data = next(iter(call.files.values()), ("file", b""))
             doc = {"file_id": "d", "file_unique_id": "d", "file_name": name, "file_size": len(data)}
             return self._message(chat_id, document=doc, **_caption(call))
         if method == "sendVideo":
+            uploaded = next(iter(call.files.values()), None)
+            file_id = hashlib.sha256(uploaded[1]).hexdigest() if uploaded else call.fields.get("video", "video-file-id")
             video = {
-                "file_id": "video-file-id",
-                "file_unique_id": "video",
+                "file_id": file_id,
+                "file_unique_id": file_id,
+                "file_size": len(uploaded[1]) if uploaded else None,
                 "width": int(call.fields.get("width", 0)),
                 "height": int(call.fields.get("height", 0)),
                 "duration": int(call.fields.get("duration", 0)),

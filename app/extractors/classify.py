@@ -42,6 +42,11 @@ _TEXT_RULES: tuple[tuple[re.Pattern[str], ErrorCode, str | None], ...] = (
         "challenge",
     ),
     (
+        re.compile(r"\[tiktok\].*your ip address is blocked from accessing this post", _I),
+        ErrorCode.ACCESS_RESTRICTED,
+        "tiktok_post_unavailable",
+    ),
+    (
         re.compile(r"blocked from accessing|ip (?:address )?is blocked|ip block", _I),
         ErrorCode.RATE_LIMITED,
         None,

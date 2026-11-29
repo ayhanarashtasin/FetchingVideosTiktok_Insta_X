@@ -42,6 +42,7 @@ from aiogram.exceptions import (
     TelegramUnauthorizedError,
 )
 from aiogram.types import (
+    BufferedInputFile,
     InlineKeyboardMarkup,
     InputFile,
     InputMediaDocument,
@@ -61,24 +62,22 @@ from app.core.contracts import (
     ExtractionResult,
     ItemKind,
     JobRecord,
+    Soundtrack,
 )
 from app.core.errors import BotError, ErrorCode
 from app.extractors.base import DirectUrlItem
 from app.logging_setup import log_event
 from app.media.delivery_plan import (
-    CAPTION_LIMIT,
     GROUP_MAX,
     Caps,
-    DeliveryPlan,
     PlannedItem,
     SendAs,
     Step,
-    caption_for,
-    display_url,
-    original_command_line,
+    plan_attribution,
     plan_delivery,
 )
 from app.media.probe import HASH_VIDEO_LIMIT
+from app.media.x_screenshot import capture_x_post
 from app.services.cleanup import WorkspaceManager
 from app.storage.db import CachedMediaItem, CachedPost, Database
 
@@ -97,14 +96,6 @@ def _extract_file_id(message: Message, send_as: SendAs) -> str | None:
         media = media[-1] if media else None
     fid = getattr(media, "file_id", None)
     return str(fid) if fid else None
-
-
-def _res_tag(width: int | None, height: int | None) -> str | None:
-    if width and height:
-        return f"{min(width, height)}p"
-    if height:
-        return f"{height}p"
-    return None
 
 
 class FdInputFile(InputFile):
@@ -151,6 +142,14 @@ class StepResult:
     abort: bool = False  # stop sending further batches
     cached_items: list[CachedMediaItem] = field(default_factory=list)
 
+    @classmethod
+    def from_messages(cls, sent: Sequence[Message], expected_count: int) -> StepResult:
+        message_ids = [message.message_id for message in sent]
+        if len(message_ids) != expected_count:
+            # We cannot tell which positions arrived. Never replay an ambiguous send.
+            return cls("unknown", message_ids=message_ids, code=ErrorCode.DELIVERY_UNKNOWN, abort=True)
+        return cls("sent", message_ids=message_ids)
+
 
 def classify_send_error(exc: BaseException) -> StepResult:
     """Map a Bot API exception to a definite failure or an ambiguous (unknown) outcome."""
@@ -196,6 +195,7 @@ class TelegramDeliverer:
         self._sleep = sleep
         self._file_ids: OrderedDict[FileKey, tuple[str, float]] = OrderedDict()
         self._delivered_cache: OrderedDict[str, list[CachedMediaItem]] = OrderedDict()
+        self._screenshot_slot = asyncio.Semaphore(1)
 
     def take_confirmed_cache_items(self, job_id: str) -> list[CachedMediaItem] | None:
         return self._delivered_cache.pop(job_id, None)
@@ -213,9 +213,20 @@ class TelegramDeliverer:
         self, job: JobRecord, request: ExtractionRequest, result: ExtractionResult, workspace: Path
     ) -> DeliveryOutcome:
         caps = Caps(
-            photo_bytes=self._s.photo_cap_bytes, file_bytes=self._s.file_cap_bytes, native_hevc=self._s.native_hevc
+            photo_bytes=self._s.photo_cap_bytes,
+            file_bytes=self._s.file_cap_bytes,
+            native_hevc=self._s.native_hevc,
+            video_bytes=job.video_cap_bytes,
         )
-        plan = plan_delivery(result.assets, mode=job.delivery_mode, caps=caps, url=job.original_url, job_id=job.id)
+        plan = plan_delivery(
+            result.assets,
+            mode=job.delivery_mode,
+            caps=caps,
+            url=job.original_url,
+            platform=job.platform,
+            original_button_enabled=self._db.original_button_enabled(job.owner_id, job.platform),
+            expected_count=result.expected_count,
+        )
         acc = _Accumulator()
         captured: list[CachedMediaItem] = []
         for r in plan.rejected:
@@ -243,7 +254,7 @@ class TelegramDeliverer:
             stop = stop or res.abort
 
         if plan.link_message and acc.confirmed:
-            await self._send_link(job, plan, acc)
+            await self._send_link_text(job, plan.link_message, plan.button_on_link, acc)
         outcome = self._outcome(acc, len(result.assets))
         if outcome.completeness is Completeness.COMPLETE:
             self._remember_delivered(job.id, captured, len(result.assets))
@@ -256,7 +267,12 @@ class TelegramDeliverer:
         so the caller can evict the stale cache entry and fall back to fresh extraction seamlessly.
         """
         items = sorted(cached.items, key=lambda i: i.position)
-        if not items:
+        cap = job.video_cap_bytes
+        if (
+            not items
+            or (cap is None and cached.video_cap_bytes is not None)
+            or not cached.fits_video_cap(min(cap, self._s.file_cap_bytes) if cap is not None else None)
+        ):
             return None
         # Chunk into contiguous same-family runs (media vs document), max 10 per group.
         runs: list[list[CachedMediaItem]] = []
@@ -267,38 +283,25 @@ class TelegramDeliverer:
             else:
                 runs.append([it])
         batches = [run[i : i + GROUP_MAX] for run in runs for i in range(0, len(run), GROUP_MAX)]
-        has_photo = any(i.kind is ItemKind.PHOTO for i in items)
-        button_allowed = job.delivery_mode is DeliveryMode.MEDIA and has_photo
-
-        captions: list[str | None] = [
-            caption_for(job.original_url, [r for i in b if (r := _res_tag(i.width, i.height))]) for b in batches
-        ]
-        embedded_command = False
-        if len(batches) == 1 and len(batches[0]) > 1 and button_allowed and captions[0] is not None:
-            with_cmd = f"{captions[0]}\n{original_command_line(job.id)}"
-            if len(with_cmd) <= CAPTION_LIMIT:
-                captions[0] = with_cmd
-                embedded_command = True
-        all_res = list(dict.fromkeys(r for i in items if (r := _res_tag(i.width, i.height))))
-        needs_link = (
-            len(batches) > 1
-            or any(c is None for c in captions)
-            or (any(len(b) > 1 for b in batches) and button_allowed and not embedded_command)
+        attribution = plan_attribution(
+            job.original_url,
+            [len(batch) for batch in batches],
+            platform=job.platform,
+            mode=job.delivery_mode,
+            has_photo=any(i.kind is ItemKind.PHOTO for i in items),
+            original_button_enabled=self._db.original_button_enabled(job.owner_id, job.platform),
+            expected_count=cached.expected_count,
         )
-        clean = display_url(job.original_url)
-        link_text = f"{clean}\n{'/'.join(all_res)}" if all_res else clean
-        button_on_media = not needs_link and button_allowed and not embedded_command
-        button_on_link = needs_link and button_allowed
 
         acc = _Accumulator()
         stop = False
-        for batch_index, (batch, cap) in enumerate(zip(batches, captions, strict=True)):
+        for batch_index, (batch, cap) in enumerate(zip(batches, attribution.captions, strict=True)):
             positions = [i.position for i in batch]
             if stop:
                 for pos in positions:
                     acc.failed.setdefault(pos, ErrorCode.UPLOAD_FAILED)
                 continue
-            kb = original_keyboard(job.id) if (button_on_media and len(batches) == 1) else None
+            kb = original_keyboard(job.id) if attribution.button_on_media else None
             try:
                 sent = await self._send_ref_batch(
                     job,
@@ -320,7 +323,7 @@ class TelegramDeliverer:
             except Exception as exc:
                 res = classify_send_error(exc)
             else:
-                res = StepResult("sent", message_ids=[m.message_id for m in sent])
+                res = StepResult.from_messages(sent, len(positions))
             self._db.record_delivery(job.id, batch_index, positions, res.outcome, res.message_ids, res.code)
             if res.outcome == "sent":
                 acc.confirmed += positions
@@ -332,8 +335,8 @@ class TelegramDeliverer:
                 acc.unknown += positions
             stop = stop or res.abort
 
-        if needs_link and acc.confirmed:
-            await self._send_link_text(job, link_text, button_on_link, acc)
+        if attribution.link_message and acc.confirmed:
+            await self._send_link_text(job, attribution.link_message, attribution.button_on_link, acc)
         return self._outcome(acc, len(items))
 
     async def deliver_direct_urls(self, job: JobRecord, items: list[DirectUrlItem]) -> DeliveryOutcome | None:
@@ -346,26 +349,20 @@ class TelegramDeliverer:
         if job.delivery_mode is not DeliveryMode.MEDIA or not (1 <= len(items) <= GROUP_MAX):
             return None
         ordered = sorted(items, key=lambda i: i.position)
+        if job.video_cap_bytes is not None and any(i.kind is ItemKind.VIDEO for i in ordered):
+            return None
         if any(it.exceeds_url_cap() for it in ordered):
             return None  # Telegram refuses URL fetches over its 5 MB photo / 20 MB video ceiling
 
-        has_photo = any(i.kind is ItemKind.PHOTO for i in ordered)
-        button_allowed = has_photo
-        resolutions = [r for i in ordered if (r := _res_tag(i.width, i.height))]
-        cap = caption_for(job.original_url, resolutions)
-        embedded_command = False
-        if len(ordered) > 1 and button_allowed and cap is not None:
-            with_cmd = f"{cap}\n{original_command_line(job.id)}"
-            if len(with_cmd) <= CAPTION_LIMIT:
-                cap = with_cmd
-                embedded_command = True
-        all_res = list(dict.fromkeys(resolutions))
-        needs_link = cap is None or (len(ordered) > 1 and button_allowed and not embedded_command)
-        clean = display_url(job.original_url)
-        link_text = f"{clean}\n{'/'.join(all_res)}" if all_res else clean
-        button_on_media = not needs_link and button_allowed and not embedded_command
-        button_on_link = needs_link and button_allowed
-        kb = original_keyboard(job.id) if button_on_media else None
+        attribution = plan_attribution(
+            job.original_url,
+            [len(ordered)],
+            platform=job.platform,
+            mode=job.delivery_mode,
+            has_photo=any(i.kind is ItemKind.PHOTO for i in ordered),
+            original_button_enabled=self._db.original_button_enabled(job.owner_id, job.platform),
+        )
+        kb = original_keyboard(job.id) if attribution.button_on_media else None
         positions = [i.position for i in ordered]
         specs = [
             (
@@ -378,7 +375,7 @@ class TelegramDeliverer:
             for i in ordered
         ]
         try:
-            sent = await self._send_ref_batch(job, specs, cap, kb, first=True)
+            sent = await self._send_ref_batch(job, specs, attribution.captions[0], kb, first=True)
         except asyncio.CancelledError:
             self._db.record_delivery(job.id, 0, positions, "unknown", [], ErrorCode.CANCELLED)
             raise
@@ -386,7 +383,10 @@ class TelegramDeliverer:
             return None  # Telegram definitely did not send; caller falls back to local download+upload
         except Exception as exc:
             res = classify_send_error(exc)
-            self._db.record_delivery(job.id, 0, positions, res.outcome, [], res.code)
+        else:
+            res = StepResult.from_messages(sent, len(positions))
+        self._db.record_delivery(job.id, 0, positions, res.outcome, res.message_ids, res.code)
+        if res.outcome != "sent":
             acc = _Accumulator()
             if res.outcome == "failed":
                 for pos in positions:
@@ -395,32 +395,30 @@ class TelegramDeliverer:
                 acc.unknown += positions
             return self._outcome(acc, len(ordered))
 
-        msg_ids = [m.message_id for m in sent]
-        self._db.record_delivery(job.id, 0, positions, "sent", msg_ids, None)
-        acc = _Accumulator(confirmed=list(positions), message_ids=list(msg_ids))
-        if len(sent) == len(ordered):
-            captured: list[CachedMediaItem] = []
-            for it, (send_as, _url, w, h, dur), msg in zip(ordered, specs, sent, strict=True):
-                fid = _extract_file_id(msg, send_as)
-                if fid:
-                    # Prefer dimensions/duration Telegram itself probed on the fetched video/photo.
-                    media_obj = getattr(msg, send_as.value, None)
-                    if isinstance(media_obj, list):
-                        media_obj = media_obj[-1] if media_obj else None
-                    captured.append(
-                        CachedMediaItem(
-                            position=it.position,
-                            kind=it.kind,
-                            send_as=send_as.value,
-                            file_id=fid,
-                            width=getattr(media_obj, "width", None) or w,
-                            height=getattr(media_obj, "height", None) or h,
-                            duration_seconds=getattr(media_obj, "duration", None) or dur,
-                        )
+        acc = _Accumulator(confirmed=list(positions), message_ids=list(res.message_ids))
+        captured: list[CachedMediaItem] = []
+        for it, (send_as, _url, w, h, dur), msg in zip(ordered, specs, sent, strict=True):
+            fid = _extract_file_id(msg, send_as)
+            if fid:
+                # Prefer dimensions/duration Telegram itself probed on the fetched video/photo.
+                media_obj = getattr(msg, send_as.value, None)
+                if isinstance(media_obj, list):
+                    media_obj = media_obj[-1] if media_obj else None
+                captured.append(
+                    CachedMediaItem(
+                        position=it.position,
+                        kind=it.kind,
+                        send_as=send_as.value,
+                        file_id=fid,
+                        width=getattr(media_obj, "width", None) or w,
+                        height=getattr(media_obj, "height", None) or h,
+                        duration_seconds=getattr(media_obj, "duration", None) or dur,
+                        size_bytes=getattr(media_obj, "file_size", None) or it.size_bytes,
                     )
-            self._remember_delivered(job.id, captured, len(ordered))
-        if needs_link:
-            await self._send_link_text(job, link_text, button_on_link, acc)
+                )
+        self._remember_delivered(job.id, captured, len(ordered))
+        if attribution.link_message:
+            await self._send_link_text(job, attribution.link_message, attribution.button_on_link, acc)
         return self._outcome(acc, len(ordered))
 
     async def _send_ref_batch(
@@ -575,32 +573,33 @@ class TelegramDeliverer:
             sources = list(files)
             sent = await self._attempt(job, items, caption, sources, keyboard, first)
 
-        cached_items: list[CachedMediaItem] = []
-        if len(sent) == len(items):
-            expires = time.monotonic() + self._s.job_metadata_ttl_hours * 3600
-            for key, item, source, message in zip(keys, items, sources, sent, strict=True):
-                fid = _extract_file_id(message, item.send_as)
-                if fid:
-                    cached_items.append(
-                        CachedMediaItem(
-                            position=item.asset.position,
-                            kind=item.asset.kind,
-                            send_as=item.send_as.value,
-                            file_id=fid,
-                            width=item.asset.width,
-                            height=item.asset.height,
-                            duration_seconds=item.asset.duration_seconds,
-                        )
+        result = StepResult.from_messages(sent, len(items))
+        if result.outcome != "sent":
+            return result
+        expires = time.monotonic() + self._s.job_metadata_ttl_hours * 3600
+        for key, item, source, message in zip(keys, items, sources, sent, strict=True):
+            fid = _extract_file_id(message, item.send_as)
+            if fid:
+                result.cached_items.append(
+                    CachedMediaItem(
+                        position=item.asset.position,
+                        kind=item.asset.kind,
+                        send_as=item.send_as.value,
+                        file_id=fid,
+                        width=item.asset.width,
+                        height=item.asset.height,
+                        duration_seconds=item.asset.duration_seconds,
+                        size_bytes=item.asset.size_bytes,
                     )
-                if isinstance(source, str) or source.read_sha256 is None or source.read_sha256 != key[-1]:
-                    continue
-                if fid:
-                    self._file_ids[key] = (fid, expires)
-                    self._file_ids.move_to_end(key)
-                    if len(self._file_ids) > RECENT_FILE_LIMIT:
-                        self._file_ids.popitem(last=False)
-
-        return StepResult("sent", message_ids=[msg.message_id for msg in sent], cached_items=cached_items)
+                )
+            if isinstance(source, str) or source.read_sha256 is None or source.read_sha256 != key[-1]:
+                continue
+            if fid:
+                self._file_ids[key] = (fid, expires)
+                self._file_ids.move_to_end(key)
+                if len(self._file_ids) > RECENT_FILE_LIMIT:
+                    self._file_ids.popitem(last=False)
+        return result
 
     async def _attempt(
         self,
@@ -653,7 +652,7 @@ class TelegramDeliverer:
 
         return await self._with_flood_wait(call)
 
-    async def _with_flood_wait(self, call: Callable[[], Awaitable[list[Message]]]) -> list[Message]:
+    async def _with_flood_wait[T](self, call: Callable[[], Awaitable[T]]) -> T:
         """Retry ONLY on 429: Telegram guarantees it processed nothing, so repeating cannot duplicate."""
         for attempt in range(MAX_FLOOD_RETRIES + 1):
             try:
@@ -665,9 +664,74 @@ class TelegramDeliverer:
         raise AssertionError("unreachable")
 
     # ------------------------------------------------------------------ extras
-    async def _send_link(self, job: JobRecord, plan: DeliveryPlan, acc: _Accumulator) -> None:
-        assert plan.link_message is not None
-        await self._send_link_text(job, plan.link_message, plan.button_on_link, acc)
+    async def prepare_post_screenshot(self, job: JobRecord, post_id: str, workspace: Path) -> bytes | None:
+        """Capture the X embed while its media is being processed."""
+        try:
+            async with self._screenshot_slot:
+                return await capture_x_post(
+                    post_id, workspace,
+                    max_bytes=self._s.file_cap_bytes,
+                    min_free_bytes=self._s.min_free_disk_bytes,
+                    proxy=self._s.egress_proxy_url,
+                )  # fmt: skip
+        except Exception as exc:
+            log_event(log, logging.WARNING, "could not capture X post", job_id=job.id,
+                      error_type=type(exc).__name__)  # fmt: skip
+            return None
+
+    async def deliver_post_screenshot(self, job: JobRecord, image: bytes) -> None:
+        """Send a prepared screenshot after confirmed X media without adding a source item."""
+        file = BufferedInputFile(image, filename="x-post.png")
+        timeout = min(self._s.upload_timeout_seconds, 15)
+        rows = self._db.list_deliveries(job.id)
+        batch_index = rows[-1].batch_index + 1
+
+        async def send() -> Message:
+            if len(image) <= self._s.photo_cap_bytes:
+                try:
+                    return await self._bot.send_photo(job.chat_id, file, request_timeout=timeout)
+                except TelegramBadRequest:
+                    pass  # A very tall post may exceed Telegram's native photo dimension limits.
+            return await self._bot.send_document(job.chat_id, file, request_timeout=timeout)
+
+        try:
+            sent = await self._with_flood_wait(send)
+        except asyncio.CancelledError:
+            self._db.record_delivery(job.id, batch_index, [], "unknown", [], ErrorCode.CANCELLED)
+            raise
+        except Exception as exc:
+            result = classify_send_error(exc)
+        else:
+            result = StepResult.from_messages([sent] if sent.photo or sent.document else [], 1)
+        self._db.record_delivery(job.id, batch_index, [], result.outcome, result.message_ids, result.code)
+
+    async def deliver_soundtrack(self, job: JobRecord, soundtrack: Soundtrack, workspace: Path) -> None:
+        """Send an optional MP3 after a confirmed single photo, outside its source-item count."""
+        try:
+            if soundtrack.size_bytes > self._s.file_cap_bytes:
+                raise BotError(ErrorCode.FILE_TOO_LARGE)
+            fd = self._ws.open_validated(workspace, soundtrack.local_path, expected_size=soundtrack.size_bytes)
+            try:
+                sent = await self._bot.send_audio(
+                    job.chat_id,
+                    FdInputFile(fd, "tiktok_soundtrack.mp3", soundtrack.size_bytes),
+                    title="TikTok soundtrack",
+                    duration=round(soundtrack.duration_seconds),
+                    request_timeout=min(8, self._s.upload_timeout_seconds),
+                )
+            finally:
+                os.close(fd)
+        except asyncio.CancelledError:
+            self._db.record_delivery(job.id, 1, [], "unknown", [], ErrorCode.CANCELLED)
+            raise
+        except BotError as err:
+            result = StepResult("failed", code=err.code)
+        except Exception as exc:
+            result = classify_send_error(exc)
+        else:
+            result = StepResult.from_messages([sent] if sent.audio is not None else [], 1)
+        # The photo occupies batch 0. An empty positions list records the send without adding a source item.
+        self._db.record_delivery(job.id, 1, [], result.outcome, result.message_ids, result.code)
 
     async def _send_link_text(self, job: JobRecord, link_text: str, with_button: bool, acc: _Accumulator) -> None:
         """The separate source-link message under an album. The media is already delivered, so a failure

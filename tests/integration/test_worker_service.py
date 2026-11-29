@@ -20,7 +20,7 @@ import pytest
 from aiohttp import web
 
 from app.config import Settings
-from app.core.contracts import ExtractionRequest, ExtractionResult, PostManifest
+from app.core.contracts import ExtractionRequest, ExtractionResult, PostManifest, Soundtrack
 from app.core.deadline import Deadline
 from app.core.errors import BotError, ErrorCode
 from app.core.url_validator import validate_url
@@ -72,6 +72,10 @@ class StubBackend:
     async def fetch(self, request, manifest, workspace, deadline):
         await self._enter("fetch", request)
         raise AssertionError("not used")
+
+    async def fetch_soundtrack(self, request, workspace, deadline, *, max_bytes):
+        await self._enter("fetch_soundtrack", request, workspace, max_bytes)
+        return Soundtrack(local_path=workspace / "soundtrack.mp3", size_bytes=12, duration_seconds=3)
 
     async def health(self):
         return True
@@ -151,7 +155,7 @@ def good_discover_body(svc: Svc, **over):
 # ============================================================================== authentication
 @pytest.mark.parametrize("secret", [None, "", "wrong", SECRET[:-1], SECRET + "x", SECRET.upper()])
 async def test_requests_without_the_exact_secret_never_reach_the_backend(svc, secret):
-    for path in ("/v1/resolve", "/v1/discover", "/v1/fetch", "/v1/health"):
+    for path in ("/v1/resolve", "/v1/discover", "/v1/fetch", "/v1/soundtrack", "/v1/health"):
         status, _ = await (
             svc.post(path, good_discover_body(svc), secret=secret)
             if path != "/v1/health"
@@ -323,6 +327,18 @@ async def test_resolve_round_trip_preserves_the_submitted_url(svc):
         await remote.aclose()
 
 
+async def test_optional_soundtrack_round_trips_with_its_own_budget(svc):
+    remote = svc.remote()
+    try:
+        workspace = svc.job_dir()
+        req = request_for("https://www.tiktok.com/@u/photo/7300000000000000000")
+        track = await remote.fetch_soundtrack(req, workspace, Deadline(8), max_bytes=100)
+        assert track == Soundtrack(local_path=workspace / "soundtrack.mp3", size_bytes=12, duration_seconds=3)
+        assert svc.backend.calls == [("fetch_soundtrack", (req, workspace, 100))]
+    finally:
+        await remote.aclose()
+
+
 async def test_an_unreachable_worker_is_a_retryable_error_not_a_crash(tmp_path):
     s = Settings(
         _env_file=None,
@@ -414,7 +430,7 @@ async def test_the_whole_bot_works_unchanged_across_the_worker_boundary(tmp_path
         assert sent == [media.jpg.read_bytes(), media.mp4_h264_aac.read_bytes(), media.png.read_bytes()]
         (job,) = e.jobs()
         assert job["state"] == "COMPLETED" and job["delivered_count"] == 3
-        assert items[0]["caption"] == f"{IG_POST}\n240p/120p/100p\nOriginal files: /orig_{job['id']}"
+        assert items[0]["caption"] == IG_POST
         assert len(e.server.calls_of("sendMessage")) == 1  # only the initial status ack, no closing link message
         assert tools.calls_to("gallery_dl"), "the extraction really ran inside the worker service"
         assert list(e.settings.work_dir.glob("*")) == []

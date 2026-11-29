@@ -102,6 +102,14 @@ async def test_original_mode_never_remuxes(media, tmp_path):
     assert all(a.processing is Processing.UNCHANGED and a.local_path.exists() for a in out)
 
 
+async def test_video_that_already_fits_a_cap_keeps_its_source_bytes(media, tmp_path):
+    video = await asset_from(media.webm_vp9_opus, dest_dir=tmp_path)
+    original = video.local_path.read_bytes()
+    (out,) = await prepare_assets([video], mode=DeliveryMode.MEDIA, video_cap_bytes=video.size_bytes)
+    assert out is video
+    assert out.local_path.read_bytes() == original
+
+
 async def test_hevc_is_native_only_when_enabled_and_never_re_encoded(media, tmp_path):
     """When NATIVE_HEVC=true, HEVC stays bit-identical (remux only if needed). When false, it transcodes."""
     hevc = await asset_from(media.mp4_hevc_aac, dest_dir=tmp_path)

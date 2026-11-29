@@ -3,20 +3,19 @@
 A PURE function: ordered assets in, an ordered send plan out. No I/O, so every rule is testable.
 
 Rules encoded here
-* Original-files mode: every item is a document (bytes preserved), never resized/re-encoded.
+* Original-files mode: photos are documents with bytes preserved.
 * Media mode: a photo is a native photo only if Telegram will accept it as one (size, dimension and
   aspect-ratio limits, image type); otherwise a document. A video is native only if Telegram's own
-  player will handle it (H.264/AAC in MP4/MOV, see media.quality); otherwise a document. Nothing is
-  ever downscaled or transcoded to fit.
+  player will handle it (H.264/AAC in MP4/MOV, see media.quality); otherwise a document.
+* A video above the user's explicit cap after preparation is rejected with VIDEO_CAP_EXCEEDED.
 * A file that exceeds the upload cap even as a document is REJECTED with FILE_TOO_LARGE - it is reported,
   never shrunk.
 * Source order is the send order. The sequence is cut into contiguous runs of one family (photo/video
   vs document - Telegram forbids mixing them in one album), each run into batches of at most 10;
   a batch of one is sent individually (albums need 2-10 items).
-* Captions carry the submitted URL stripped of query parameters and fragments (`?` / `#`). Every batch's
-  first item gets one; if the URL does not fit a caption it is never truncated - a separate message carries
-  it. Albums with photos (and any multi-step plan) end with a separate source-link message, which is also
-  where the `Original files` button goes because a media group cannot hold an inline keyboard.
+* Attribution uses the submitted URL without query parameters or fragments. TikTok photo carousels
+  have one source-link message after their last batch. Photo results can show an optional
+  `Original files` button. For albums the button goes on the final source-link message.
 """
 
 from __future__ import annotations
@@ -25,7 +24,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
-from app.core.contracts import DeliveryMode, ItemKind, MediaAsset
+from app.core.contracts import DeliveryMode, ItemKind, MediaAsset, Platform
 from app.core.errors import ErrorCode
 from app.media.quality import is_native_video
 
@@ -47,6 +46,7 @@ class Caps:
     photo_bytes: int
     file_bytes: int
     native_hevc: bool = False
+    video_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -89,32 +89,52 @@ class DeliveryPlan:
     button_on_link: bool  # ...or on the final link message
 
 
+@dataclass(frozen=True)
+class Attribution:
+    captions: tuple[str | None, ...]
+    link_message: str | None
+    button_on_media: bool
+    button_on_link: bool
+
+
 def display_url(url: str) -> str:
     """Strip tracking query parameters and fragments (keep everything before `?` / `#`)."""
     return url.split("?", 1)[0].split("#", 1)[0]
 
 
-def asset_resolution(asset: MediaAsset) -> str | None:
-    """Compact resolution tag like `720p` / `1080p` / `360p` (shortest side for portrait/landscape)."""
-    if asset.width and asset.height:
-        return f"{min(asset.width, asset.height)}p"
-    if asset.height:
-        return f"{asset.height}p"
-    return None
-
-
-def original_command_line(job_id: str) -> str:
-    return f"Original files: /orig_{job_id}"
-
-
-def caption_for(url: str, resolutions: Sequence[str] = ()) -> str | None:
+def caption_for(url: str) -> str | None:
     clean = display_url(url)
-    unique = [r for r in dict.fromkeys(resolutions) if r]
-    if unique:
-        with_res = f"{clean}\n{'/'.join(unique)}"
-        if len(with_res) <= CAPTION_LIMIT:
-            return with_res
     return clean if len(clean) <= CAPTION_LIMIT else None
+
+
+def plan_attribution(
+    url: str,
+    batch_sizes: Sequence[int],
+    *,
+    platform: Platform | None,
+    mode: DeliveryMode,
+    has_photo: bool,
+    original_button_enabled: bool,
+    expected_count: int | None = None,
+) -> Attribution:
+    """Choose the same captions and Original files placement for files, cached IDs and URLs."""
+    if not batch_sizes:
+        return Attribution((), None, False, False)
+    link_text = display_url(url)
+    button_allowed = mode is DeliveryMode.MEDIA and has_photo and original_button_enabled
+    album = len(batch_sizes) > 1 or batch_sizes[0] > 1
+    tiktok_carousel = platform is Platform.TIKTOK and has_photo and max(expected_count or 0, sum(batch_sizes)) > 1
+    if tiktok_carousel or (button_allowed and album):
+        # Telegram albums cannot carry the keyboard, so keep attribution on the closing message.
+        return Attribution((None,) * len(batch_sizes), link_text, False, button_allowed)
+    caption = caption_for(url)
+    needs_link = len(batch_sizes) > 1 or caption is None
+    return Attribution(
+        (caption,) * len(batch_sizes),
+        link_text if needs_link else None,
+        button_allowed and not needs_link,
+        button_allowed and needs_link,
+    )
 
 
 def photo_is_native(asset: MediaAsset, caps: Caps) -> tuple[bool, str | None]:
@@ -152,6 +172,12 @@ def decide(asset: MediaAsset, mode: DeliveryMode, caps: Caps) -> PlannedItem | R
             return PlannedItem(asset, SendAs.PHOTO)
         return PlannedItem(asset, SendAs.DOCUMENT, why) if asset.size_bytes <= caps.file_bytes else reject()
 
+    if caps.video_bytes is not None and asset.size_bytes > caps.video_bytes:
+        return Rejected(
+            asset.position, asset.source_item_id, ErrorCode.VIDEO_CAP_EXCEEDED,
+            f"{asset.size_bytes} bytes exceeds the user's {caps.video_bytes}-byte video cap",
+        )  # fmt: skip
+
     native = asset.size_bytes <= caps.file_bytes and is_native_video(
         container=asset.container, video_codec=asset.video_codec, audio_codec=asset.audio_codec,
         pix_fmt=asset.pix_fmt, native_hevc=caps.native_hevc,
@@ -184,42 +210,32 @@ def chunk(items: list[PlannedItem]) -> list[list[PlannedItem]]:
 
 
 def plan_delivery(
-    assets: list[MediaAsset], *, mode: DeliveryMode, caps: Caps, url: str, job_id: str | None = None
+    assets: list[MediaAsset],
+    *,
+    mode: DeliveryMode,
+    caps: Caps,
+    url: str,
+    platform: Platform | None = None,
+    original_button_enabled: bool = False,
+    expected_count: int | None = None,
 ) -> DeliveryPlan:
     decisions = [decide(a, mode, caps) for a in sorted(assets, key=lambda a: a.position)]
     planned = [d for d in decisions if isinstance(d, PlannedItem)]
     rejected = tuple(d for d in decisions if isinstance(d, Rejected))
     batches = chunk(planned)
-    steps = tuple(
-        Step(
-            items=tuple(batch),
-            caption=caption_for(url, [r for i in batch if (r := asset_resolution(i.asset))]),
-        )
-        for batch in batches
+    attribution = plan_attribution(
+        url,
+        [len(batch) for batch in batches],
+        platform=platform,
+        mode=mode,
+        has_photo=any(i.asset.kind is ItemKind.PHOTO for i in planned),
+        original_button_enabled=original_button_enabled,
+        expected_count=expected_count,
     )
-    has_photo = any(i.asset.kind is ItemKind.PHOTO for i in planned)
-    button_allowed = mode is DeliveryMode.MEDIA and has_photo
-    # Single-batch albums cannot carry an inline keyboard in Telegram, so embed a 1-tap /orig_<id>
-    # command in the caption instead of sending a second message whenever it fits within CAPTION_LIMIT.
-    embedded_command = False
-    if len(steps) == 1 and steps[0].is_group and button_allowed and job_id is not None and steps[0].caption is not None:
-        with_cmd = f"{steps[0].caption}\n{original_command_line(job_id)}"
-        if len(with_cmd) <= CAPTION_LIMIT:
-            steps = (Step(items=steps[0].items, caption=with_cmd),)
-            embedded_command = True
-    all_res = list(dict.fromkeys(r for i in planned if (r := asset_resolution(i.asset))))
-    any_caption_missing = any(s.caption is None for s in steps)
-    needs_link = bool(steps) and (
-        len(steps) > 1
-        or any_caption_missing
-        or (any(s.is_group for s in steps) and button_allowed and not embedded_command)
-    )
-    clean = display_url(url)
-    link_text = f"{clean}\n{'/'.join(all_res)}" if all_res else clean
     return DeliveryPlan(
-        steps=steps,
+        steps=tuple(Step(tuple(batch), caption) for batch, caption in zip(batches, attribution.captions, strict=True)),
         rejected=rejected,
-        link_message=link_text if needs_link else None,
-        button_on_media=bool(steps) and not needs_link and button_allowed and not embedded_command,
-        button_on_link=needs_link and button_allowed,
+        link_message=attribution.link_message,
+        button_on_media=attribution.button_on_media,
+        button_on_link=attribution.button_on_link,
     )

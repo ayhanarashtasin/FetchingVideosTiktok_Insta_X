@@ -4,7 +4,8 @@ Tries a lossless stream-copy remux into MP4 first whenever the source codecs are
 Telegram-compatible (H.264/AAC in MKV/TS/FLV...). In Media mode, if a video is still not natively
 playable in Telegram (HEVC when `native_hevc=false`, 10-bit/non-yuv420p, VP9, AV1, Opus audio, or
 a failed remux), falls back to transcoding to H.264 (`yuv420p`) + AAC `.mp4` (`+faststart`) so
-Telegram plays it inline at full resolution. Original-files mode never remuxes or transcodes.
+Telegram plays it inline at full resolution. An explicit video size cap takes precedence over
+these defaults and encodes only videos that exceed the requested size.
 
 FFmpeg is told `-protocol_whitelist file` and `-nostdin`, takes only local absolute paths we generate,
 and never receives a URL.
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -21,11 +23,17 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from app.core.contracts import DeliveryMode, ItemKind, MediaAsset, Processing
+from app.core.contracts import DeliveryMode, ItemKind, MediaAsset, Processing, Soundtrack
 from app.core.deadline import Deadline
 from app.logging_setup import log_event
-from app.media.probe import ProbeInfo, probe_file
-from app.media.quality import NATIVE_AUDIO_CODECS, _audio_family, can_remux_to_mp4, is_native_video
+from app.media.probe import ProbeInfo, probe_audio_file, probe_file
+from app.media.quality import (
+    CAPPED_VIDEO_MAX_EDGE,
+    NATIVE_AUDIO_CODECS,
+    _audio_family,
+    can_remux_to_mp4,
+    is_native_video,
+)
 from app.services.subprocess_runner import ProcessRunner, SubprocessRunner, sanitized_env
 
 log = logging.getLogger(__name__)
@@ -34,6 +42,62 @@ REMUX_CONCURRENCY = 2
 TRANSCODE_CRF = "25"  # ~25% smaller uploads than CRF 23 while keeping clean mobile/desktop quality
 NVENC_CQ = "33"  # matches libx264 CRF 25 file size while encoding ~2-3x faster on NVIDIA GPUs
 _HW_ENCODER_CACHE: dict[str, str | None] = {}
+
+
+async def prepare_soundtrack(
+    source: Path,
+    deadline: Deadline,
+    *,
+    max_bytes: int,
+    min_free_bytes: int,
+    runner: ProcessRunner,
+) -> Soundtrack | None:
+    """Keep standalone MP3 bytes; otherwise produce a verified MP3 from the audio stream."""
+    size = await asyncio.to_thread(os.path.getsize, source)
+    if not 0 < size <= max_bytes:
+        return None
+    info = await probe_audio_file(source, runner=runner, timeout=deadline.cap(3.0))
+    dest = source.with_suffix(".mp3")
+    if info.format_name == info.codec == "mp3":
+        await asyncio.to_thread(source.replace, dest)
+        return Soundtrack(local_path=dest, size_bytes=size, duration_seconds=info.duration_seconds)
+
+    ffmpeg = shutil.which("ffmpeg")
+    output_limit = max_bytes - size
+    if not ffmpeg or output_limit <= 0:
+        return None
+    audio_args = ["-c:a", "copy"] if info.codec == "mp3" else ["-c:a", "libmp3lame", "-q:a", "2"]
+    args = [
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-y",
+        "-protocol_whitelist", "file", "-i", str(source),
+        "-map", "0:a:0", *audio_args, "-fs", str(output_limit), "-f", "mp3", str(dest),
+    ]  # fmt: skip
+    result = await runner.run(
+        args,
+        cwd=source.parent,
+        env=sanitized_env(source.parent),
+        timeout=deadline.cap(5.0),
+        watch_dir=source.parent,
+        min_free_bytes=min_free_bytes,
+    )
+    if (
+        result.returncode != 0
+        or result.timed_out
+        or result.killed_for_budget
+        or not await asyncio.to_thread(dest.is_file)
+    ):
+        return None
+    size = await asyncio.to_thread(os.path.getsize, dest)
+    if not 0 < size < output_limit:
+        return None  # FFmpeg can succeed at -fs while truncating the track.
+    prepared = await probe_audio_file(dest, runner=runner, timeout=deadline.cap(3.0))
+    if (
+        prepared.format_name != "mp3"
+        or prepared.codec != "mp3"
+        or abs(prepared.duration_seconds - info.duration_seconds) > DURATION_TOLERANCE
+    ):
+        return None
+    return Soundtrack(local_path=dest, size_bytes=size, duration_seconds=prepared.duration_seconds)
 
 
 def _probe_hw_h264_sync(ffmpeg: str) -> str | None:
@@ -68,6 +132,7 @@ async def _hw_h264_encoder(ffmpeg: str, runner: ProcessRunner) -> str | None:
 
 def _transcode_encode_args(
     *,
+    video_codec: str | None,
     audio_codec: str | None,
     duration_seconds: float | None,
     max_file_bytes: int | None,
@@ -91,8 +156,12 @@ def _transcode_encode_args(
             *rate_args, "-pix_fmt", "yuv420p",
         ]  # fmt: skip
     else:
+        # VP9-to-H.264 conversion is CPU-heavy on the VPS. Use a cheaper motion search
+        # while retaining veryfast's rate control and the source resolution.
+        motion_args = ["-x264-params", "me=dia:subme=1"] if video_codec == "vp9" else []
         vcodec_args = [
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", TRANSCODE_CRF, *rate_args, "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", *motion_args, "-crf", TRANSCODE_CRF,
+            *rate_args, "-pix_fmt", "yuv420p",
         ]  # fmt: skip
     return [
         "-vf", "scale=max(2\\,trunc(iw/2)*2):max(2\\,trunc(ih/2)*2)",
@@ -229,6 +298,7 @@ async def transcode_to_mp4(
 
         def _build_args(src: Path, dest: Path, _enc: str | None = enc) -> list[str]:
             encode_args = _transcode_encode_args(
+                video_codec=asset.video_codec,
                 audio_codec=asset.audio_codec,
                 duration_seconds=asset.duration_seconds,
                 max_file_bytes=max_file_bytes,
@@ -264,6 +334,92 @@ async def transcode_to_mp4(
         )
         if out is not None:
             return out
+    return None
+
+
+async def _compress_video(
+    asset: MediaAsset,
+    *,
+    cap: int,
+    runner: ProcessRunner,
+    ffmpeg: str,
+    min_free_bytes: int,
+    deadline: Deadline | None,
+) -> MediaAsset | None:
+    """Fast one-pass H.264/AAC encoding with room for MP4 overhead. Never truncate to meet the cap."""
+    duration = asset.duration_seconds
+    if duration is None or not math.isfinite(duration) or duration <= 0:
+        return None
+    has_audio = asset.audio_codec is not None
+    total_bps = int(min(30_000_000, cap * 8 * 0.91 / duration))
+    over_bytes = 0
+
+    def valid_probe(probed: ProbeInfo) -> bool:
+        nonlocal over_bytes
+        if (
+            probed.kind is not ItemKind.VIDEO
+            or probed.container != "mp4"
+            or probed.video_codec != "h264"
+            or probed.pix_fmt != "yuv420p"
+            or (probed.audio_codec != "aac" if has_audio else probed.has_audio)
+            or probed.duration_seconds is None
+            or not math.isfinite(probed.duration_seconds)
+            or abs(probed.duration_seconds - duration) > DURATION_TOLERANCE
+        ):
+            return False
+        if probed.size_bytes > cap:
+            over_bytes = probed.size_bytes
+            return False
+        return True
+
+    for _ in range(2):
+        audio_bps = min(64_000, total_bps // 4) if has_audio else 0
+        video_bps = total_bps - audio_bps
+        if video_bps < 16_000 or (has_audio and audio_bps < 12_000):
+            return None
+        if video_bps >= 500_000:
+            edge, fps = CAPPED_VIDEO_MAX_EDGE, 24
+        elif video_bps >= 220_000:
+            edge, fps = 640, 20
+        elif video_bps >= 100_000:
+            edge, fps = 480, 16
+        else:
+            edge, fps = 320, 12
+        # Drop surplus frames before scaling. Never enlarge smaller inputs.
+        filters = (
+            f"fps='if(gt(source_fps,0),min(source_fps,{fps}),{fps})',"
+            f"scale=w='min(iw,{edge})':h='min(ih,{edge})':"
+            "force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear"
+        )
+        audio_args = (
+            ["-map", "0:a:0", "-c:a", "aac", "-b:a", str(audio_bps), "-ac", "2" if audio_bps >= 48_000 else "1"]
+            if has_audio
+            else ["-an"]
+        )
+        args = [
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-y",
+            "-protocol_whitelist", "file", "-threads", "3", "-i", str(asset.local_path),
+            "-map", "0:V:0", "-map_metadata", "-1", "-map_chapters", "-1",
+            "-filter_threads", "1", "-vf", filters,
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads:v", "3",
+            "-b:v", str(video_bps), "-maxrate", str(video_bps), "-bufsize", str(video_bps // 2),
+            *audio_args, "-movflags", "+faststart", "-f", "mp4",
+        ]  # fmt: skip
+        over_bytes = 0
+        # Only spend a second pass if a complete, compatible output exceeded the byte limit.
+        out = await _run_ffmpeg_mp4(
+            asset,
+            prefix="cap",
+            build_args=lambda _src, dest, args=args: [*args, str(dest)],
+            runner=runner,
+            timeout=deadline.cap(120.0) if deadline is not None else 120.0,
+            min_free_bytes=min_free_bytes,
+            valid_probe=valid_probe,
+            processing=Processing.TRANSCODED,
+        )
+        if out is not None or not over_bytes:
+            return out
+        total_bps = int(total_bps * cap / over_bytes * 0.9)
     return None
 
 
@@ -404,6 +560,7 @@ async def merge_tracks_to_mp4(
     probed = None
     for enc in encoders:
         encode_args = _transcode_encode_args(
+            video_codec=v_info.video_codec,
             audio_codec=audio_codec,
             duration_seconds=v_info.duration_seconds,
             max_file_bytes=max_file_bytes,
@@ -438,23 +595,26 @@ async def prepare_assets(
     ffmpeg: str | None = None,
     min_free_bytes: int = 0,
     max_file_bytes: int | None = None,
+    video_cap_bytes: int | None = None,
     deadline: Deadline | None = None,
 ) -> list[MediaAsset]:
-    """Ensure videos in Media mode are Telegram-playable (lossless remux first, else H.264/AAC transcode).
-
-    Original-files mode never remuxes or transcodes: it delivers exactly what was downloaded (or merged
-    by yt-dlp's stream copy). Photos are never touched.
-    """
-    if mode is DeliveryMode.ORIGINAL:
+    """Prepare for playback by default, or compress videos above an explicitly requested cap."""
+    if mode is DeliveryMode.ORIGINAL and video_cap_bytes is None:
         return assets
     # `ffmpeg=None` -> look it up on PATH; an explicit empty string means "FFmpeg is unavailable".
     exe = shutil.which("ffmpeg") if ffmpeg is None else ffmpeg
     if not exe:
         return assets
     run = runner or SubprocessRunner()
+    if video_cap_bytes is not None and max_file_bytes is not None:
+        video_cap_bytes = min(video_cap_bytes, max_file_bytes)
 
     def _needs_prepare(asset: MediaAsset) -> bool:
-        return asset.kind is ItemKind.VIDEO and not is_native_video(
+        if asset.kind is not ItemKind.VIDEO:
+            return False
+        if video_cap_bytes is not None:
+            return asset.size_bytes > video_cap_bytes
+        return not is_native_video(
             container=asset.container,
             video_codec=asset.video_codec,
             audio_codec=asset.audio_codec,
@@ -474,6 +634,19 @@ async def prepare_assets(
     async def _one(asset: MediaAsset) -> MediaAsset:
         async with sem:
             t0 = time.monotonic()
+            if video_cap_bytes is not None:
+                compressed = await _compress_video(
+                    asset, cap=video_cap_bytes, runner=run, ffmpeg=exe,
+                    min_free_bytes=min_free_bytes, deadline=deadline,
+                )  # fmt: skip
+                log_event(
+                    log, logging.INFO, "video cap compression",
+                    cap_bytes=video_cap_bytes,
+                    in_bytes=asset.size_bytes,
+                    out_bytes=compressed.size_bytes if compressed is not None else None,
+                    prepare_s=round(time.monotonic() - t0, 2),
+                )  # fmt: skip
+                return compressed if compressed is not None else asset  # delivery rejects a remaining over-cap file
             if can_remux_to_mp4(
                 video_codec=asset.video_codec,
                 audio_codec=asset.audio_codec,

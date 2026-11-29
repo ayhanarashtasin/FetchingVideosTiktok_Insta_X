@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from app.core.contracts import DeliveryMode, ItemKind, MediaAsset
+from app.core.contracts import DeliveryMode, ItemKind, MediaAsset, Platform
 from app.core.errors import ErrorCode
 from app.media.delivery_plan import (
     CAPTION_LIMIT,
@@ -22,6 +22,7 @@ from app.media.delivery_plan import (
 WORK = Path(__file__).resolve().parent / "work"  # absolute on every OS; never touched
 URL = "https://www.instagram.com/p/ABCdef12345/?igsh=tracking"
 CLEAN_URL = "https://www.instagram.com/p/ABCdef12345/"
+X_URL = "https://x.com/user/status/1700000000000000000"
 CAPS = Caps(photo_bytes=9_500_000, file_bytes=49_000_000)
 LOCAL_CAPS = Caps(photo_bytes=9_500_000, file_bytes=1_900_000_000)
 
@@ -183,6 +184,19 @@ def test_rejected_items_leave_the_rest_in_order_and_are_reported():
     assert [(r.position, r.code) for r in plan.rejected] == [(1, ErrorCode.FILE_TOO_LARGE)]
 
 
+@pytest.mark.parametrize("mode", list(DeliveryMode))
+def test_video_cap_rejects_one_byte_over_and_does_not_apply_to_photos(mode):
+    limit = 5_000_000
+    plan = plan_delivery(
+        [photo(0, size=limit + 1), video(1, size=limit + 1), video(2, size=limit)],
+        mode=mode,
+        caps=Caps(photo_bytes=9_500_000, file_bytes=49_000_000, video_bytes=limit),
+        url=URL,
+    )
+    assert [pos for step in plan.steps for pos in step.positions] == [0, 2]
+    assert [(r.position, r.code) for r in plan.rejected] == [(1, ErrorCode.VIDEO_CAP_EXCEEDED)]
+
+
 def test_nothing_deliverable_yields_an_empty_plan():
     plan = plan_delivery([video(0, size=80_000_000)], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL)
     assert plan.steps == () and plan.link_message is None and not plan.button_on_media and len(plan.rejected) == 1
@@ -190,73 +204,76 @@ def test_nothing_deliverable_yields_an_empty_plan():
 
 # --- captions + source link + the Original-files button (photos only) ----------------------------------------------
 def test_a_single_item_carries_the_caption_and_the_button_itself():
-    plan = plan_delivery([photo(0)], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL)
-    assert plan.steps[0].caption == f"{CLEAN_URL}\n1080p"  # query stripped + resolution, no extra words
+    plan = plan_delivery(
+        [photo(0)], mode=DeliveryMode.MEDIA, caps=CAPS, url=f"{X_URL}?tracking=1",
+        platform=Platform.X, original_button_enabled=True,
+    )  # fmt: skip
+    assert plan.steps[0].caption == X_URL
     assert plan.link_message is None and plan.button_on_media and not plan.button_on_link
 
 
-def test_a_single_video_carries_url_and_resolution_without_original_files_button():
-    plan = plan_delivery([video(0)], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL)
-    assert plan.steps[0].caption == f"{CLEAN_URL}\n720p"
+def test_a_single_video_carries_only_the_url_and_no_original_files_button():
+    plan = plan_delivery(
+        [video(0)], mode=DeliveryMode.MEDIA, caps=CAPS, url=X_URL, platform=Platform.X, original_button_enabled=True
+    )
+    assert plan.steps[0].caption == X_URL
     assert plan.link_message is None and not plan.button_on_media and not plan.button_on_link
 
 
 def test_video_only_album_has_no_original_files_button_or_extra_link_message():
     plan = plan_delivery([video(0), video(1)], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL)
-    assert plan.steps[0].caption == f"{CLEAN_URL}\n720p"
+    assert plan.steps[0].caption == CLEAN_URL
     assert plan.link_message is None and not plan.button_on_media and not plan.button_on_link
 
 
 def test_albums_get_a_separate_final_link_message_carrying_the_button():
-    plan = plan_delivery([photo(0), photo(1), photo(2)], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL)
-    assert plan.steps[0].caption == f"{CLEAN_URL}\n1080p"  # first item of the batch still captioned
-    assert plan.link_message == f"{CLEAN_URL}\n1080p" and plan.button_on_link and not plan.button_on_media
+    plan = plan_delivery(
+        [photo(0), photo(1), photo(2)], mode=DeliveryMode.MEDIA, caps=CAPS, url=X_URL,
+        platform=Platform.X, original_button_enabled=True,
+    )  # fmt: skip
+    assert plan.steps[0].caption is None
+    assert plan.link_message == X_URL and plan.button_on_link and not plan.button_on_media
 
 
-def test_single_album_with_job_id_embeds_original_command_without_link_message():
-    jid = "a" * 32
-    plan = plan_delivery([photo(0), photo(1)], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL, job_id=jid)
-    assert plan.steps[0].caption == f"{CLEAN_URL}\n1080p\nOriginal files: /orig_{jid}"
+@pytest.mark.parametrize("platform", [Platform.INSTAGRAM, Platform.X])
+def test_album_without_an_original_files_button_carries_its_caption(platform):
+    plan = plan_delivery(
+        [photo(0), photo(1)], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL, platform=platform,
+        original_button_enabled=False,
+    )  # fmt: skip
+    assert plan.steps[0].caption == CLEAN_URL
     assert plan.link_message is None and not plan.button_on_media and not plan.button_on_link
-
-    # Video-only and Original-mode albums stay single-message without an /orig_ command.
-    vplan = plan_delivery([video(0), video(1)], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL, job_id=jid)
-    assert vplan.steps[0].caption == f"{CLEAN_URL}\n720p" and vplan.link_message is None
-    oplan = plan_delivery([photo(0), photo(1)], mode=DeliveryMode.ORIGINAL, caps=CAPS, url=URL, job_id=jid)
-    assert oplan.steps[0].caption == f"{CLEAN_URL}\n1080p" and oplan.link_message is None
-
-    # A near-limit URL that has room for URL+res but not the /orig_ line falls back to link_message cleanly.
-    long_url = "https://x.com/u/status/" + "1" * (CAPTION_LIMIT - len("https://x.com/u/status/") - 10)
-    fplan = plan_delivery([photo(0), photo(1)], mode=DeliveryMode.MEDIA, caps=CAPS, url=long_url, job_id=jid)
-    assert fplan.steps[0].caption == f"{long_url}\n1080p"
-    assert fplan.link_message == f"{long_url}\n1080p" and fplan.button_on_link
 
 
 def test_multi_step_plans_end_with_a_link_message_even_without_groups():
     plan = plan_delivery(
         [photo(0), photo(1, w=40, h=1000), video(2, container="mkv")], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL
     )
-    assert len(plan.steps) == 2 and plan.link_message is not None and plan.button_on_link
+    assert len(plan.steps) == 2 and plan.link_message is not None and not plan.button_on_link
 
 
 def test_every_batch_of_a_long_album_has_a_caption_and_one_link_message_closes_it():
     plan = plan_delivery([photo(i) for i in range(21)], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL)
     assert len(plan.steps) == 3 and all(s.caption for s in plan.steps)
-    assert plan.link_message and plan.button_on_link
+    assert plan.link_message and not plan.button_on_link
 
 
 def test_original_mode_has_no_original_files_button():
     for assets in ([photo(0)], [photo(0), photo(1)]):
-        plan = plan_delivery(assets, mode=DeliveryMode.ORIGINAL, caps=CAPS, url=URL)
+        plan = plan_delivery(
+            assets, mode=DeliveryMode.ORIGINAL, caps=CAPS, url=X_URL, platform=Platform.X, original_button_enabled=True
+        )
         assert not plan.button_on_media and not plan.button_on_link
 
 
 def test_a_long_url_is_never_truncated_a_separate_message_carries_it():
     long_url = "https://x.com/someuser/status/" + "1" * 1100
     assert len(long_url) > CAPTION_LIMIT and caption_for(long_url) is None
-    plan = plan_delivery([photo(0)], mode=DeliveryMode.MEDIA, caps=CAPS, url=long_url)
+    plan = plan_delivery(
+        [photo(0)], mode=DeliveryMode.MEDIA, caps=CAPS, url=long_url, platform=Platform.X, original_button_enabled=True
+    )
     assert plan.steps[0].caption is None
-    assert plan.link_message == f"{long_url}\n1080p"  # full, untruncated
+    assert plan.link_message == long_url  # full, untruncated
     assert plan.button_on_link and not plan.button_on_media
 
 

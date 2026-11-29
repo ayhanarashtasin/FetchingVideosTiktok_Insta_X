@@ -46,7 +46,7 @@ from app.extractors.direct_download import (
     DirectTarget,
     FileTooLargeDirect,
 )
-from app.media.quality import select_format
+from app.media.quality import CAPPED_VIDEO_MAX_EDGE, select_format
 
 _STATUS = re.compile(r"/(?P<user>[A-Za-z0-9_]{1,15}|i(?:/web)?)/status/(?P<id>\d+)")
 GD_OPTIONS = {
@@ -255,17 +255,18 @@ class TwitterAdapter:
             found = self.cache.take(request.job_id)
             assert found is not None
         tweet_id = found.manifest.post_id
+        download_ctx = self.ctx.for_download(request)
         if found.source == "ytdlp":
             item = found.manifest.items[0]
             path, choice, processing, note = await fetch_ytdlp_video(
-                self.ctx,
+                download_ctx,
                 request.extraction_url,
                 item.candidate_formats,
                 found.yt_sources,
                 found.yt_info_json,
                 workspace,
                 deadline,
-                mode=request.delivery_mode,
+                mode=request.source_merge_mode,
                 duration=found.yt_duration,
                 hint="tweet",
                 session_supported=False,
@@ -281,11 +282,11 @@ class TwitterAdapter:
             )
             return FetchOutcome(items=[fetched], expected_count=1, count_verified=True)
         if found.source == "fast_api":
-            fast_outcome = await self._fetch_fast_api(found, workspace, deadline)
+            fast_outcome = await self._fetch_fast_api(download_ctx, found, workspace, deadline)
             if fast_outcome is not None:
                 return fast_outcome
         return await fetch_via_gallerydl(
-            self.ctx,
+            download_ctx,
             found,
             request.extraction_url,
             workspace,
@@ -294,16 +295,18 @@ class TwitterAdapter:
             use_cookies=False,
             hint="tweet",
             session_supported=False,
-            mode=request.delivery_mode,
+            mode=request.source_merge_mode,
             ytdlp_id_matches=lambda i: i == tweet_id or i.startswith(f"{tweet_id}_"),
         )
 
-    async def _fetch_fast_api(self, found: Discovered, workspace: Path, deadline: Deadline) -> FetchOutcome | None:
+    async def _fetch_fast_api(
+        self, ctx: ExtractionContext, found: Discovered, workspace: Path, deadline: Deadline
+    ) -> FetchOutcome | None:
         """Download fast-API-discovered items concurrently, downgrading single oversized videos cleanly."""
         if self.ctx.downloader is None or not found.manifest.items:
             return None
         manifest = found.manifest
-        cap = self.ctx.file_cap_bytes
+        cap = ctx.file_cap_bytes
         out_dir = workspace / "gd"
 
         # Single video with multiple MP4 variants: downgrade >50 MB videos directly without a subprocess.
@@ -313,23 +316,35 @@ class TwitterAdapter:
             if variants:
                 skipped_oversized = False
                 top_v = variants[0]
-                for idx, v in enumerate(variants):
+                sources = [(v, cap) for v in variants]
+                if ctx.video_cap_bytes is not None and len(variants) > 1:
+                    # The downloader rejects a known over-cap source on its first response, before the full transfer.
+                    fitting = [(v, ctx.video_cap_bytes) for v in variants[:6]]
+                    # If none fit, decode a smaller rendition that can still fill the capped output dimensions.
+                    lighter = next(
+                        (v for v in reversed(variants) if max(v.width or 0, v.height or 0) >= CAPPED_VIDEO_MAX_EDGE),
+                        top_v,
+                    )
+                    sources = [*fitting, (lighter, None), *((v, None) for v in variants if v is not lighter)]
+                for idx, (v, limit) in enumerate(sources):
                     dest = out_dir / f"001.{v.ext}"
                     try:
                         res = await self.ctx.downloader.download_many(
                             [DirectTarget(key=1, url=v.url, dest=dest)],
                             workspace,
                             deadline,
-                            max_file_bytes=cap,
+                            max_file_bytes=limit,
                         )
                     except FileTooLargeDirect:
                         skipped_oversized = True
                         continue
                     except DirectFormatMissing:
-                        if idx < len(variants) - 1:
+                        if idx < len(sources) - 1:
                             continue
                         return None
                     except DirectDownloadUnavailable:
+                        if limit is not None and ctx.video_cap_bytes is not None:
+                            continue
                         return None
                     note = None
                     if skipped_oversized and cap is not None:

@@ -13,8 +13,8 @@ import contextlib
 import os
 import re
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -41,6 +41,7 @@ from app.extractors.direct_download import (
 from app.extractors.fast_api import FastApiClient, FastVideoVariant
 from app.extractors.gallerydl_runner import GalleryDlRunner
 from app.extractors.ytdlp_runner import YtDlpRunner, YtFormatSource
+from app.media.quality import CAPPED_VIDEO_MAX_EDGE, FormatChoice, exact_choice_bytes
 from app.services.subprocess_runner import ProcessRunner
 
 PHOTO_EXT = frozenset({"jpg", "jpeg", "png", "webp", "avif", "heic"})
@@ -88,6 +89,13 @@ class ExtractionContext:
     runner: ProcessRunner | None = None
     native_hevc: bool = False
     min_free_bytes: int = 0
+    video_cap_bytes: int | None = None
+
+    def for_download(self, request: ExtractionRequest) -> ExtractionContext:
+        # The downloader still enforces the job's disk budget. Telegram's size limit applies to the encoded result.
+        if request.video_cap_bytes is None:
+            return self
+        return replace(self, file_cap_bytes=None, video_cap_bytes=request.video_cap_bytes)
 
 
 @dataclass
@@ -127,6 +135,7 @@ class Discovered:
     yt_duration: float | None = None
     use_cookies: bool = False
     hint: str | None = None
+    soundtrack_urls: tuple[str, ...] = ()  # optional TikTok music mirrors; worker-only
 
 
 class DiscoveryCache:
@@ -290,6 +299,56 @@ def _is_direct_source(src: YtFormatSource | None) -> bool:
     )
 
 
+async def _prefer_capped_source(
+    ctx: ExtractionContext,
+    choices: Sequence[FormatChoice],
+    sources: Mapping[str, YtFormatSource],
+    deadline: Deadline,
+) -> FormatChoice:
+    """Skip an encode if a full rendition fits; otherwise limit decode work for a downscaled encode."""
+    top = choices[0]
+    cap = ctx.video_cap_bytes
+    if cap is None or len(choices) <= 1 or top.video is None:
+        return top
+    best_id = top.video.format_id
+    source = sources.get(best_id)
+    top_bytes = exact_choice_bytes(top)
+    if top_bytes is None and ctx.downloader is not None and source is not None and _is_direct_source(source):
+        # For split streams, the video track alone can prove this version needs compression.
+        top_bytes = await ctx.downloader.probe_size(source.url, deadline, headers=source.headers, timeout=1.5)
+    if top_bytes is None or top_bytes <= cap:
+        return top
+
+    has_audio = top.video.has_audio or top.audio is not None
+    alternatives = [
+        choice
+        for choice in choices[1:]
+        if choice.video is not None and (not has_audio or choice.video.has_audio or choice.audio is not None)
+    ]
+    for choice in alternatives:
+        size = exact_choice_bytes(choice)
+        if size is not None and size <= cap:
+            return choice
+
+    def decode_pixels(choice: FormatChoice) -> int:
+        assert choice.video is not None
+        return (choice.video.width or 0) * (choice.video.height or 0)
+
+    return min(
+        (
+            choice
+            for choice in alternatives
+            if choice.video is not None
+            and max(choice.video.width or 0, choice.video.height or 0) >= CAPPED_VIDEO_MAX_EDGE
+            and 0 < decode_pixels(choice) < decode_pixels(top)
+            and _is_direct_source(sources.get(choice.video.format_id))
+            and (choice.audio is None or _is_direct_source(sources.get(choice.audio.format_id)))
+        ),
+        key=decode_pixels,
+        default=top,
+    )
+
+
 async def fetch_ytdlp_video(
     ctx: ExtractionContext,
     url: str,
@@ -316,13 +375,15 @@ async def fetch_ytdlp_video(
     from app.media.prepare import merge_tracks_to_mp4
     from app.media.quality import (
         estimated_choice_bytes,
-        exact_choice_bytes,
         format_quality_note,
         ranked_choices,
     )
 
     choices = ranked_choices(formats)
     top = choices[0]
+    preferred = await _prefer_capped_source(ctx, choices, sources, deadline)
+    if preferred is not top:
+        choices = [preferred, *(choice for choice in choices if choice is not preferred)]
     cap = ctx.file_cap_bytes
     skipped_oversized = forced_downgrade
     oversized_tiers: list[tuple[int, float]] = []  # (pixels, tbr) already proven > cap

@@ -89,7 +89,7 @@ class Settings(BaseSettings):
     default_delivery_mode: DeliveryMode = DeliveryMode.MEDIA
     max_concurrent_jobs: Annotated[int, Field(ge=1, le=8)] = 2
     max_active_jobs_per_user: Annotated[int, Field(ge=1, le=4)] = 1
-    max_queue_size: Annotated[int, Field(ge=1, le=100)] = 10
+    max_queue_size: Annotated[int, Field(ge=1, le=100)] = 40
     max_items_per_job: Annotated[int, Field(ge=1, le=100)] = 30
     extraction_timeout_seconds: Annotated[int, Field(ge=5, le=900)] = 120
     upload_timeout_seconds: Annotated[int, Field(ge=10, le=7200)] = 600

@@ -18,6 +18,7 @@ import asyncio
 import dataclasses
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from app.bot import messages
@@ -28,13 +29,15 @@ from app.core.contracts import (
     DeliveryMode,
     DeliveryOutcome,
     ExtractionResult,
+    ItemKind,
     JobState,
+    Platform,
     PostManifest,
     PostType,
 )
 from app.core.deadline import Deadline
 from app.core.errors import BotError, ErrorCode, IllegalTransitionError
-from app.core.job_queue import JobHandle
+from app.core.job_queue import BatchPosition, JobHandle
 from app.core.ports import Deliverer, ExtractionBackend, Notifier
 from app.core.retry import retry_async
 from app.core.url_validator import UrlKind, ValidatedUrl
@@ -43,6 +46,8 @@ from app.services.cleanup import WorkspaceManager
 from app.storage.db import CachedPost, Database
 
 log = logging.getLogger(__name__)
+_TIKTOK_MIN_COOLDOWN_SECONDS = 60.0
+_SOUNDTRACK_TIMEOUT_SECONDS = 8.0
 
 
 @dataclasses.dataclass
@@ -63,7 +68,9 @@ class RunContext:
     resolved_post_id: str | None = None
     resolved_post_hint: str | None = None
     expected_count: int | None = None
+    single_photo: bool = False
     status_tasks: list[asyncio.Task[None]] = dataclasses.field(default_factory=list)
+    batch: BatchPosition | None = None
 
 
 def decide_final_state(result: ExtractionResult, outcome: DeliveryOutcome) -> JobState:
@@ -110,12 +117,13 @@ class JobRunner:
         self.notifier = notifier
         self.workspaces = workspaces
         self._sleep = sleep
+        self._tiktok_retry_at = 0.0
         self.consecutive_extraction_failures = 0  # read by the optional alerting monitor
 
     # ------------------------------------------------------------------ public
     async def run(self, handle: JobHandle) -> None:
         job_id = handle.job.id
-        ctx = RunContext()
+        ctx = RunContext(batch=handle.batch)
         started = time.monotonic()
         shutdown = False
         workspace: Path | None = None
@@ -156,6 +164,11 @@ class JobRunner:
 
     def _fire_status(self, ctx: RunContext, job, text: str) -> None:
         """Send a progress update without blocking extraction or upload on Telegram RTT."""
+        if ctx.batch is not None:
+            # One progress send per link is enough, including links fulfilled from cache.
+            if text == messages.SENDING:
+                return
+            text = f"Processing {ctx.batch.number} of {ctx.batch.total}: {text}"
         ctx.status_tasks.append(asyncio.create_task(self.notifier.status(job, text), name=f"status-{job.id[:8]}"))
 
     def _advance_to_uploading(self, job_id: str, expected_count: int | None) -> None:
@@ -180,7 +193,48 @@ class JobRunner:
             self._raise_if_cancelled(handle)
         ctx.resolved_post_id = validated.post_id
         ctx.resolved_post_hint = validated.post_hint
+        prepare_screenshot = getattr(self.deliverer, "prepare_post_screenshot", None)
+        send_screenshot = getattr(self.deliverer, "deliver_post_screenshot", None)
+        screenshot_task = None
+        try:
+            if (
+                job.platform is Platform.X
+                and validated.post_id
+                and prepare_screenshot is not None
+                and send_screenshot is not None
+                and not handle.cancel_event.is_set()
+            ):
+                screenshot_task = asyncio.create_task(prepare_screenshot(job, validated.post_id, workspace))
+            await self._deliver_post(handle, validated, workspace, ctx)
+            if (
+                screenshot_task is not None
+                and send_screenshot is not None
+                and ctx.outcome
+                and ctx.outcome.confirmed_positions
+                and not ctx.outcome.unknown_positions
+                and not handle.cancel_event.is_set()
+            ):
+                image = await screenshot_task
+                if image and not handle.cancel_event.is_set():
+                    await send_screenshot(job, image)
+            if (
+                ctx.state is JobState.COMPLETED
+                and ctx.single_photo
+                and job.platform is Platform.TIKTOK
+                and job.delivery_mode is DeliveryMode.MEDIA
+            ):
+                await self._deliver_soundtrack(handle, validated, workspace)
+        finally:
+            if screenshot_task is not None:
+                screenshot_task.cancel()
+                await asyncio.gather(screenshot_task, return_exceptions=True)
+            drop_discovery = getattr(self.extractor, "drop_cached_discovery", None)
+            if drop_discovery is not None:
+                drop_discovery(handle.request.job_id, validated.platform)
 
+    async def _deliver_post(self, handle: JobHandle, validated: ValidatedUrl, workspace: Path, ctx: RunContext) -> None:
+        job_id = handle.job.id
+        job = self.db.get_job(job_id) or handle.job
         # 1. Pre-extraction Telegram file_id cache hit (public non-Story posts only).
         deliver_cached = getattr(self.deliverer, "deliver_cached", None)
         if (
@@ -189,8 +243,11 @@ class JobRunner:
             and validated.post_id
             and validated.post_hint != "story"
         ):
-            cached = self.db.get_media_cache(job.platform, validated.post_id, job.delivery_mode)
-            if cached is not None:
+            cap = job.video_cap_bytes
+            cached = self.db.get_media_cache(job.platform, validated.post_id, job.delivery_mode, cap)
+            if cached is None and cap is not None:
+                cached = self.db.get_media_cache(job.platform, validated.post_id, job.delivery_mode)
+            if cached is not None and cached.fits_video_cap(cap):
                 self._advance_to_uploading(job_id, cached.expected_count)
                 self._fire_status(ctx, job, messages.SENDING)
                 t0 = time.monotonic()
@@ -200,13 +257,16 @@ class JobRunner:
                     ctx.cache_hit = True
                     ctx.outcome = outcome
                     ctx.expected_count = cached.expected_count
+                    ctx.single_photo = (
+                        cached.expected_count == len(cached.items) == 1 and cached.items[0].kind is ItemKind.PHOTO
+                    )
                     ctx.state = _decide_direct_state(len(cached.items), outcome)
                     if ctx.state is JobState.FAILED:
                         code = next(iter(outcome.failure_codes.values()), ErrorCode.UPLOAD_FAILED)
                         ctx.error = BotError(code)
                     return
                 # Stale file_id rejected cleanly before any send: evict and extract fresh.
-                self.db.delete_media_cache(job.platform, validated.post_id, job.delivery_mode)
+                self.db.delete_media_cache(job.platform, validated.post_id, job.delivery_mode, cached.video_cap_bytes)
 
         start = time.monotonic()
         try:
@@ -246,11 +306,46 @@ class JobRunner:
         finally:
             ctx.telegram_s = round(time.monotonic() - start, 1)
         ctx.state = decide_final_state(ctx.result, ctx.outcome)
+        ctx.single_photo = (
+            ctx.result.expected_count == len(ctx.result.assets) == 1 and ctx.result.assets[0].kind is ItemKind.PHOTO
+        )
         if ctx.state is JobState.FAILED:
             code = next(iter(ctx.outcome.failure_codes.values()), ErrorCode.UPLOAD_FAILED)
             ctx.error = BotError(code)
         elif ctx.state is JobState.COMPLETED and ctx.result.completeness == "complete":
             self._store_media_cache(job, ctx, expected=ctx.result.expected_count)
+
+    async def _deliver_soundtrack(self, handle: JobHandle, validated: ValidatedUrl, workspace: Path) -> None:
+        fetch = getattr(self.extractor, "fetch_soundtrack", None)
+        send = getattr(self.deliverer, "deliver_soundtrack", None)
+        if fetch is None or send is None or handle.cancel_event.is_set() or time.monotonic() < self._tiktok_retry_at:
+            return
+        try:
+            max_bytes = self.settings.max_temp_bytes_per_job - self.workspaces.tree_size(workspace)
+            if max_bytes <= 0:
+                return
+            request = handle.request.model_copy(
+                update={
+                    "extraction_url": validated.extraction_url,
+                    "resolved_url": validated.extraction_url,
+                    "post_hint": validated.post_hint,
+                }
+            )
+            timeout = min(self.settings.extraction_timeout_seconds, _SOUNDTRACK_TIMEOUT_SECONDS)
+            try:
+                async with asyncio.timeout(timeout):
+                    track = await fetch(request, workspace, Deadline(timeout), max_bytes=max_bytes)
+            except BotError as err:
+                if err.code is ErrorCode.RATE_LIMITED:
+                    self._pause_tiktok(err)
+                raise
+            if track is not None and not handle.cancel_event.is_set():
+                await send(handle.job, track, workspace)
+        except Exception as exc:
+            # Optional audio never turns a confirmed photo into a failed job.
+            log_event(
+                log, logging.INFO, "TikTok soundtrack skipped", job_id=handle.job.id, error_type=type(exc).__name__
+            )
 
     def _store_media_cache(self, job, ctx: RunContext, *, expected: int | None) -> None:
         if self.settings.media_cache_ttl_seconds <= 0 or not ctx.resolved_post_id or ctx.resolved_post_hint == "story":
@@ -268,6 +363,7 @@ class JobRunner:
                 delivery_mode=job.delivery_mode,
                 expected_count=expected,
                 items=items,
+                video_cap_bytes=job.video_cap_bytes,
             ),
             ttl_seconds=self.settings.media_cache_ttl_seconds,
         )
@@ -278,6 +374,49 @@ class JobRunner:
             raise BotError(ErrorCode.CANCELLED)
 
     # ------------------------------------------------------------------ extraction
+    def _pause_tiktok(self, error: BotError) -> BotError:
+        now = time.monotonic()
+        cooldown = max(_TIKTOK_MIN_COOLDOWN_SECONDS, error.retry_after or 0)
+        self._tiktok_retry_at = max(self._tiktok_retry_at, now + cooldown)
+        remaining = self._tiktok_retry_at - now
+        log_event(
+            log,
+            logging.WARNING,
+            "pausing TikTok extraction after a rate limit",
+            upstream_reason=error.reason,
+            retry_after_s=round(remaining, 1),
+        )
+        return BotError(ErrorCode.RATE_LIMITED, reason="tiktok_cooldown", retry_after=remaining)
+
+    async def _retry_extraction[T](
+        self,
+        platform: Platform,
+        attempt: Callable[[], Awaitable[T]],
+        *,
+        on_retry: Callable[[int, float, BaseException], None] | None = None,
+    ) -> T:
+        async def guarded_attempt() -> T:
+            if platform is not Platform.TIKTOK:
+                return await attempt()
+            remaining = self._tiktok_retry_at - time.monotonic()
+            if remaining > 0:
+                raise BotError(ErrorCode.RATE_LIMITED, reason="tiktok_cooldown", retry_after=remaining)
+            try:
+                return await attempt()
+            except BotError as error:
+                if error.code is not ErrorCode.RATE_LIMITED:
+                    raise
+                raise self._pause_tiktok(error) from None
+
+        return await retry_async(
+            guarded_attempt,
+            max_retries=self.settings.retry_max_attempts,
+            base_delay=self.settings.retry_base_delay_seconds,
+            max_delay=self.settings.retry_max_delay_seconds,
+            sleep=self._sleep,
+            on_retry=on_retry,
+        )
+
     async def _resolve_short_link(self, handle: JobHandle, validated: ValidatedUrl, ctx: RunContext) -> ValidatedUrl:
         s = self.settings
 
@@ -292,13 +431,7 @@ class JobRunner:
             finally:
                 ctx.resolve_s = round(time.monotonic() - t0, 1)
 
-        return await retry_async(
-            attempt,
-            max_retries=s.retry_max_attempts,
-            base_delay=s.retry_base_delay_seconds,
-            max_delay=s.retry_max_delay_seconds,
-            sleep=self._sleep,
-        )
+        return await self._retry_extraction(validated.platform, attempt)
 
     async def _extract(
         self, handle: JobHandle, validated: ValidatedUrl, workspace: Path, ctx: RunContext
@@ -307,7 +440,6 @@ class JobRunner:
         job_id = handle.job.id
         direct_rejected = False
         direct_candidates_fn = getattr(self.extractor, "direct_url_candidates", None)
-        drop_discovery_fn = getattr(self.extractor, "drop_cached_discovery", None)
         deliver_direct_fn = getattr(self.deliverer, "deliver_direct_urls", None)
 
         async def attempt() -> tuple[ExtractionResult | None, DeliveryOutcome | None]:
@@ -338,6 +470,10 @@ class JobRunner:
                         not direct_rejected
                         and s.direct_telegram_url
                         and request.delivery_mode is DeliveryMode.MEDIA
+                        and (
+                            request.video_cap_bytes is None
+                            or all(item.kind is ItemKind.PHOTO for item in manifest.items)
+                        )
                         and direct_candidates_fn is not None
                         and deliver_direct_fn is not None
                     ):
@@ -352,8 +488,7 @@ class JobRunner:
                             if outcome is not None:
                                 ctx.telegram_s = round(time.monotonic() - tg0, 1)
                                 ctx.expected_count = manifest.expected_count
-                                if drop_discovery_fn is not None:
-                                    drop_discovery_fn(request.job_id, manifest.platform)
+                                ctx.single_photo = manifest.is_verified_single_photo
                                 return None, outcome
                             direct_rejected = True
 
@@ -378,14 +513,7 @@ class JobRunner:
             )
 
         try:
-            result, direct_outcome = await retry_async(
-                attempt,
-                max_retries=s.retry_max_attempts,
-                base_delay=s.retry_base_delay_seconds,
-                max_delay=s.retry_max_delay_seconds,
-                sleep=self._sleep,
-                on_retry=on_retry,
-            )
+            result, direct_outcome = await self._retry_extraction(validated.platform, attempt, on_retry=on_retry)
         except BotError as err:
             if err.code in {ErrorCode.EXTRACTOR_CHANGED, ErrorCode.DOWNLOAD_TIMEOUT}:
                 self.consecutive_extraction_failures += 1
@@ -437,6 +565,7 @@ class JobRunner:
         report = FinalReport(
             state=job.state,
             original_url=job.original_url,
+            batch=ctx.batch,
             delivered=job.delivered_count,
             expected=(result.expected_count if result and result.expected_count is not None else job.expected_count),
             omitted_positions=[o.position for o in (result.omissions if result else []) if o.position is not None],
@@ -459,6 +588,7 @@ class JobRunner:
             delivered=job.delivered_count,
             expected=report.expected,
             error_code=error_code.value if isinstance(error_code, ErrorCode) else error_code,
+            error_reason=ctx.error.reason if ctx.error else None,
             cache_hit=ctx.cache_hit,
             direct_url=ctx.direct_url,
             resolve_s=ctx.resolve_s,

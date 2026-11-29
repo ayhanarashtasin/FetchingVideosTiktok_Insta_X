@@ -21,6 +21,7 @@ class ErrorCode(StrEnum):
     DOWNLOAD_TIMEOUT = "DOWNLOAD_TIMEOUT"
     LIMIT_EXCEEDED = "LIMIT_EXCEEDED"
     FILE_TOO_LARGE = "FILE_TOO_LARGE"
+    VIDEO_CAP_EXCEEDED = "VIDEO_CAP_EXCEEDED"
     MEDIA_INVALID = "MEDIA_INVALID"
     UPLOAD_FAILED = "UPLOAD_FAILED"
     DELIVERY_UNKNOWN = "DELIVERY_UNKNOWN"
@@ -99,6 +100,8 @@ class BotError(Exception):
             return False
         if self.code is ErrorCode.UPLOAD_FAILED:
             return self.safe_to_retry
+        if self.code is ErrorCode.RATE_LIMITED:
+            return self.reason != "tiktok_cooldown"
         return True
 
     @property

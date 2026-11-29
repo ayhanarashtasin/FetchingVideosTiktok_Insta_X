@@ -153,6 +153,17 @@ class PostManifest(_Model):
     # Extractor warnings that signal silently skipped media (see gallery-dl "Missing media").
     skipped_media_warning: bool = False
 
+    @property
+    def is_verified_single_photo(self) -> bool:
+        return (
+            self.access is Access.PERMITTED_PUBLIC
+            and self.post_type is PostType.PHOTO
+            and self.count_verified
+            and not self.skipped_media_warning
+            and self.expected_count == len(self.items) == 1
+            and self.items[0].kind is ItemKind.PHOTO
+        )
+
     @model_validator(mode="after")
     def _items_ordered(self) -> PostManifest:
         positions = [i.position for i in self.items]
@@ -172,6 +183,12 @@ class ExtractionRequest(_Model):
     platform: Platform
     delivery_mode: DeliveryMode = DeliveryMode.MEDIA
     post_hint: str | None = None
+    video_cap_bytes: Annotated[int, Field(gt=0, strict=True)] | None = None
+
+    @property
+    def source_merge_mode(self) -> DeliveryMode:
+        # Stream-copy split tracks before opt-in compression, so the video is encoded only once.
+        return DeliveryMode.ORIGINAL if self.video_cap_bytes is not None else self.delivery_mode
 
 
 class MediaAsset(_Model):
@@ -220,6 +237,14 @@ class ExtractionResult(_Model):
         if positions != sorted(set(positions)):
             raise ValueError("result assets must be unique and ordered by source position")
         return self
+
+
+class Soundtrack(_Model):
+    """A verified local MP3 accompanying a photo, separate from its source-item count."""
+
+    local_path: Path
+    size_bytes: Annotated[int, Field(gt=0)]
+    duration_seconds: Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
 def derive_completeness(
@@ -281,3 +306,4 @@ class JobRecord(_Model):
     created_at: str
     updated_at: str
     expires_at: str
+    video_cap_bytes: Annotated[int, Field(gt=0, strict=True)] | None = None

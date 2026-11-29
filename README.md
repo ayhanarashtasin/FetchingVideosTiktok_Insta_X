@@ -1,11 +1,10 @@
 # Telegram Social Media Downloader Bot
 
 A self-hosted Telegram bot for TikTok, Instagram and X/Twitter that runs **natively** on **Windows** and **Linux VPS**
-(no Docker required). Paste **one** post URL in a private chat to receive the photos and videos in source order with the
-original link and an *Original files* button for byte-exact photo delivery. It never silently downscales or
-substitutes media: in Media mode non-native videos are losslessly remuxed first (or auto-transcoded to H.264/AAC `.mp4`
-when needed for inline playback), Original-files mode keeps source bytes untouched, and oversized files are reported,
-not shrunk.
+(no Docker required). Paste up to **20** post URLs in a private chat to receive the photos and videos in source order with the
+original link and an *Original files* button for byte-exact photo delivery. In Media mode non-native videos are
+losslessly remuxed first (or auto-transcoded to H.264/AAC `.mp4` when needed for inline playback).
+The bot keeps the source resolution by default. Use `/maxcap` to opt in to video compression.
 
 Specifications: [PRD](PRD.md) · [Architecture](architecture.md) · [Task plan](tasks.md) · [Dev log](ops/dev-log.md)
 
@@ -28,13 +27,13 @@ have been run and recorded.
 | Input | Delivered | Notes |
 | --- | --- | --- |
 | TikTok video, `vm.`/`vt.tiktok.com` short links | Video (+audio) | Highest-resolution source the extractor offers; separate tracks are merged by stream copy only. |
-| TikTok photo-mode post | All slides in order (audio track not sent) | Fewer items than the source declares is reported as *partial*. |
+| TikTok photo-mode post | In Media mode, a single photo is followed by its MP3 soundtrack when available. Carousels send the photos in order with one final source link. | Fewer items than the source declares is reported as *partial*. |
 | Instagram single photo / Reel / carousel (public) | Photos and videos in source order | Anonymous access only. A login wall is reported, never bypassed. |
 | Instagram Story (one URL = one Story) | That Story's photo or video | Only after proving it is public (account not private, no close-friends/subscriber marker) and only with an owner-authorised session you provide. Fails closed. |
-| X/Twitter post (photos, video, GIF, mixed) | The post's own attachments, in order | Quoted-post and retweet media are rejected; no session is ever used. |
+| X/Twitter post (photos, video, GIF, mixed) | The post's own attachments in order, then a dark-mode image of its username and text | Uses X's public embed when available. For sensitive posts that can't be embedded, the bot can generate an image from its public media lookup. No X session is used; quoted-post and retweet media are excluded. |
 
 Not supported, by design: private or restricted content, profiles/highlights/lives/ads, anything that needs
-defeating a login, CAPTCHA or rate limit, more than one link per message, group chats.
+defeating a login, CAPTCHA or rate limit, group chats.
 
 ## Prerequisites
 
@@ -43,8 +42,10 @@ defeating a login, CAPTCHA or rate limit, more than one link per message, group 
   * Windows: `winget install Gyan.FFmpeg` (then open a new terminal so `PATH` updates)
   * Ubuntu/Debian: `sudo apt-get install -y ffmpeg` (installed automatically by `ops/setup-ubuntu.sh`)
 * **Git** (for cloning and updates)
+* **[Google Chrome](https://www.google.com/chrome/)** for X screenshots. The bot runs it headlessly with a temporary
+  profile. If no caption image can be made, any successfully retrieved media is still delivered.
 
-No Docker, Chromium, Node.js, or external database server is needed.
+No Docker, separate Node.js install, or external database is needed.
 
 ## Quick start — Windows
 
@@ -122,9 +123,21 @@ When something misbehaves: [ops/troubleshooting.md](ops/troubleshooting.md).
 
 ## Using it
 
-Send a supported URL in a private chat with the bot. `/settings` toggles **Media** (default: photos/videos shown
-natively, lossless only) and **Original files** (everything as documents, unmodified). `/cancel` stops your
-active or queued job. After an album the closing message carries the link and an *Original files* button.
+Send a supported URL in a private chat with the bot, or paste up to 20 links, one per line, in a single message.
+The bot processes a batch in order, reports skipped or failed links by number, and sends each result as it finishes.
+Each queued link counts toward `MAX_QUEUE_SIZE`. `/settings` chooses **Media** (default: photos/videos shown
+in chat) or **Original files** (photos sent as unmodified files). `/cancel` stops your active or queued job,
+including all remaining links in its batch. In Media mode, choose which platforms show the **Original files**
+button on photo results. Use `/enable ig`, `/enable tiktok`, or `/enable x` to show it, and `/disable ig`,
+`/disable tiktok`, or `/disable x` to hide it. The preference is saved per account and platform. By default,
+the button is on for X and off for Instagram and TikTok. `/enable` and `/disable` without a platform still work for X.
+
+Use `/maxcap 5MB` to set a personal limit of **5,000,000 bytes per video** on new links, including batches.
+The bot uses a full-length source rendition that already fits when one is available. Otherwise it compresses
+the video to a full-length MP4 when possible.
+Photos are unaffected. If no complete video fits, the bot reports the failure for that item. Use `/maxcap` to
+check your current limit and `/maxcap off` to turn it off.
+
 Outcomes are never optimistic: *complete*, *partial* (with the missing positions), *unverified* (the source could
 not prove how many items exist) or *delivery unknown* (an upload may or may not have arrived; it is never replayed
 automatically, you get a Retry button).
@@ -141,7 +154,8 @@ automatically, you get a Retry button).
   egress proxy on `127.0.0.1`.
 * **Secrets:** Never in logs, Telegram or git (a pre-commit scanner in `.githooks/pre-commit` enforces it); the optional
   Instagram cookies file is copied privately per job inside the throw-away workspace so the original is never modified.
-* **Honesty:** No silent downscale or thumbnail substitution; Original-files mode never re-encodes; counts and omissions are reported.
+* **Honesty:** The optional video cap is the only reason the bot re-encodes a video to reduce its size.
+  Photos in Original-files mode are byte-exact; counts and omissions are reported.
 
 ## Verifying it for real (Owner-Only Live Acceptance)
 
@@ -201,7 +215,7 @@ app/media/        probe, quality selection, lossless remux / H.264 auto-transcod
 app/services/     subprocess runner, workspaces, Telegram sender, optional egress proxy, alerts, health
 app/storage/      SQLite (WAL) and migrations
 ops/              setup-ubuntu.sh, deploy, troubleshooting, dev log, feasibility evidence, test report
-scripts/          feasibility probe, Telegram smoke test, latency check, secret scanner
+scripts/          feasibility probe, Telegram smoke test, secret scanner
 start-bot.bat     Windows native launcher
 tests/            unit, contract, integration, live (opt-in), fixtures
 ```

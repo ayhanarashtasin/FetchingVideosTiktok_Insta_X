@@ -6,6 +6,7 @@ contacts a real internal service.
 
 from __future__ import annotations
 
+import contextlib
 import socket
 
 import pytest
@@ -188,10 +189,11 @@ def test_socket_tuning_keeps_os_autotuning_and_enlarges_elsewhere(monkeypatch, a
     try:
         assert tuned.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
         for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
-            if autotuned:
-                assert tuned.getsockopt(socket.SOL_SOCKET, opt) == plain.getsockopt(socket.SOL_SOCKET, opt)
-            else:
-                assert tuned.getsockopt(socket.SOL_SOCKET, opt) >= ng.TCP_BUFFER_BYTES
+            if not autotuned and plain.getsockopt(socket.SOL_SOCKET, opt) < ng.TCP_BUFFER_BYTES:
+                # Compare the effective request on the same kernel; it can clamp the buffer size.
+                with contextlib.suppress(OSError):
+                    plain.setsockopt(socket.SOL_SOCKET, opt, ng.TCP_BUFFER_BYTES)
+            assert tuned.getsockopt(socket.SOL_SOCKET, opt) == plain.getsockopt(socket.SOL_SOCKET, opt)
     finally:
         tuned.close()
         plain.close()

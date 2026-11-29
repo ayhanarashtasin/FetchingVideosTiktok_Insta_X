@@ -3,11 +3,13 @@ markup. The error wording follows PRD section 9."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from app.core.contracts import DeliveryMode, JobState
+from app.core.contracts import DeliveryMode, JobState, Platform
 from app.core.errors import BotError, ErrorCode
+from app.core.job_queue import MAX_BATCH_LINKS, BatchPosition
 
 FETCHING = "Fetching media..."
 SENDING = "Sending..."
@@ -23,14 +25,16 @@ START_TEXT = (
     "https://www.tiktok.com/@user/video/123...\n"
     "https://www.instagram.com/p/abc123/\n"
     "https://x.com/user/status/123...\n\n"
-    "One link per message. Use /help for details and /settings to choose how files are sent.\n\n"
+    f"Send one link or paste up to {MAX_BATCH_LINKS} links, one per line. Use /help for details and /settings "
+    "to choose how files are sent.\n\n"
     "Please only download content you are allowed to save. Private or restricted posts are not "
     "supported and are never bypassed."
 )
 
 HELP_TEXT = (
     "How it works\n"
-    "Paste one post link. I reply with the media; the original link is shown below it.\n\n"
+    f"Paste one post link or up to {MAX_BATCH_LINKS}, one per line. I process batches in order and send each result "
+    "as it finishes.\n\n"
     "Links\n"
     "- Send a link to a single post, Reel, video or photo post.\n"
     "- Stories: send the link to ONE specific Story (instagram.com/stories/<user>/<id>). Stories "
@@ -38,13 +42,16 @@ HELP_TEXT = (
     "- Profiles, hashtags and other pages are not supported.\n\n"
     "Quality\n"
     "- Media mode (default): photos and videos you can view right in the chat. Telegram may compress photos.\n"
-    "- Original files mode: photos are sent as uncompressed files (videos stay playable). Choose it in /settings, or "
-    "use 'Original files' (button or /orig_... link) on a photo result "
-    "(the source is fetched again, so it can fail if the post is gone).\n"
-    "- I never reduce the resolution. If a file is too big for Telegram I tell you instead.\n\n"
+    "- Original files mode: choose it in /settings to send photos as uncompressed files. Photo results can also "
+    "show an Original files button that fetches the source again.\n"
+    "- I compress videos to a size limit only when you set /maxcap.\n"
+    "- X posts: I send a screenshot or caption image with the username and text after the media, when available.\n\n"
     "Commands\n"
     "/settings - choose Media or Original files\n"
-    "/cancel - stop the current download\n"
+    "/maxcap 5MB - cap each video at 5 MB; /maxcap shows the current limit; /maxcap off disables it\n"
+    "/enable ig, /enable tiktok, /enable x - show the Original files button for that platform\n"
+    "/disable ig, /disable tiktok, /disable x - hide the button for that platform\n"
+    "/cancel - stop the current link and clear any remaining links in its batch\n"
     "/help - this message\n\n"
     "Common messages\n"
     "- 'private or restricted': I only fetch public posts.\n"
@@ -55,16 +62,32 @@ HELP_TEXT = (
 UNSUPPORTED_MESSAGE_TYPE = "Please send a TikTok, Instagram, or X post link as text."
 ALREADY_RUNNING = "A download is already in progress. Send /cancel to stop it, or wait until it finishes."
 QUEUE_FULL = "I'm busy with other requests right now. Please try again in a moment."
+BATCH_TOO_LARGE = f"Please send up to {MAX_BATCH_LINKS} links per message."
 NOTHING_TO_CANCEL = "There is no active download to cancel. (Media that was already sent stays in the chat.)"
 CANCELLED_QUEUED = "Cancelled. Nothing was downloaded."
-CANCELLING = "Cancelling..."
 ACTION_EXPIRED = "This action has expired. Please send the link again."
 ACTION_NOT_ALLOWED = "This action isn't available."
+ORIGINAL_BUTTON_USAGE = (
+    "Choose a platform: /enable ig, /enable tiktok, or /enable x. Use /disable with the same platform to turn it off."
+)
 NOT_RETRYABLE = "This request can't be retried automatically. Please send the link again."
 INTERNAL_ERROR = "Something went wrong on my side. Please try again later."
 RETRY_BUTTON = "Retry"
 ORIGINAL_BUTTON = "Original files"
 SETTINGS_SAVED = "Saved."
+
+
+def batch_receipt(*, queued: int, total: int, skipped: Sequence[tuple[int, BotError]]) -> str:
+    if queued:
+        count = f"{queued} of {total}" if skipped else str(queued)
+        text = f"Queued {count} links. I'll send the results in order. /cancel stops the batch."
+    else:
+        text = "No supported links to queue."
+    return "\n".join([text, *(f"Skipped link {number}: {error_text(error)}" for number, error in skipped)])
+
+
+def batch_cancelled(*, queued: int) -> str:
+    return f"Batch stopped. Removed {queued} queued link{'s' if queued != 1 else ''}."
 
 
 def settings_text(mode: DeliveryMode) -> str:
@@ -76,6 +99,32 @@ def settings_text(mode: DeliveryMode) -> str:
     return f"Delivery mode for new links:\n{current}\n\nChoose:"
 
 
+_PLATFORM_NAMES = {Platform.INSTAGRAM: "Instagram", Platform.TIKTOK: "TikTok", Platform.X: "X"}
+
+
+def original_button_text(platform: Platform, enabled: bool) -> str:
+    return f"Original files button for {_PLATFORM_NAMES[platform]}: {'enabled' if enabled else 'disabled'}."
+
+
+def original_button_disabled(platform: Platform) -> str:
+    target = "ig" if platform is Platform.INSTAGRAM else platform.value
+    return f"The Original files button for {_PLATFORM_NAMES[platform]} is off. Send /enable {target} to turn it on."
+
+
+def _mb(max_bytes: int) -> str:
+    return f"{max_bytes / 1_000_000:.6f}".rstrip("0").rstrip(".")
+
+
+def video_cap_text(max_bytes: int | None) -> str:
+    if max_bytes is None:
+        return "Video size cap is off. Send /maxcap 5MB to set it."
+    return f"Video size cap: {_mb(max_bytes)} MB ({max_bytes:,} bytes) per video. Send /maxcap off to disable it."
+
+
+def video_cap_usage(max_bytes: int) -> str:
+    return f"Send a positive limit up to {_mb(max_bytes)} MB, e.g. /maxcap 5MB, or /maxcap off."
+
+
 def original_link_line(url: str) -> str:
     return f"Original link: {url}"
 
@@ -85,6 +134,7 @@ def original_link_line(url: str) -> str:
 # --------------------------------------------------------------------------------------
 _REASON_TEXT = {
     ("INVALID_URL", "multiple_urls"): "Please send one link at a time.",
+    ("ACCESS_RESTRICTED", "tiktok_post_unavailable"): "TikTok did not make this post available to the bot.",
     ("UNSUPPORTED_POST", "story_id_required"): (
         "Story links must point to one specific Story. Open the Story, copy its link and send that."
     ),
@@ -112,6 +162,7 @@ _CODE_TEXT = {
     ErrorCode.DOWNLOAD_TIMEOUT: "Fetching took too long and was stopped. Please try again later.",
     ErrorCode.LIMIT_EXCEEDED: "This post is larger than the configured limits (items or size). Nothing was sent.",
     ErrorCode.FILE_TOO_LARGE: "The source file exceeds the configured Telegram upload limit. No quality was reduced.",
+    ErrorCode.VIDEO_CAP_EXCEEDED: "I couldn't fit this video under your /maxcap limit. Raise it or use /maxcap off.",
     ErrorCode.MEDIA_INVALID: "The downloaded file was not valid media, so I did not send it.",
     ErrorCode.UPLOAD_FAILED: "Telegram rejected the upload. Please try again later.",
     ErrorCode.DELIVERY_UNKNOWN: "Sending was interrupted and I can't tell whether it arrived. I did not resend it.",
@@ -128,6 +179,10 @@ def error_text(err: BotError) -> str:
         special = _REASON_TEXT.get((err.code.value, err.reason))
         if special:
             return special
+    if err.code is ErrorCode.RATE_LIMITED and err.reason == "tiktok_cooldown" and err.retry_after:
+        seconds = max(1, math.ceil(err.retry_after))
+        wait = f"{math.ceil(seconds / 60)} min" if seconds >= 60 else f"{seconds} s"
+        return f"TikTok is limiting requests. Please try this link again in about {wait}."
     if err.code is ErrorCode.RATE_LIMITED and err.retry_after and err.retry_after >= 60:
         minutes = int(err.retry_after // 60)
         return f"The platform is limiting requests. Please try again in about {minutes} min."
@@ -149,6 +204,7 @@ class FinalReport:
     failure_codes: Sequence[ErrorCode] = ()
     error: BotError | None = None
     retry_offered: bool = False
+    batch: BatchPosition | None = None
 
 
 def _human_positions(positions: Sequence[int]) -> str:
@@ -182,6 +238,8 @@ def final_text(r: FinalReport) -> str | None:
             head += f" {_human_positions(failed)} could not be sent."
         if ErrorCode.FILE_TOO_LARGE in r.failure_codes:
             head += " Some files exceed the Telegram upload limit; no quality was reduced."
+        if ErrorCode.VIDEO_CAP_EXCEEDED in r.failure_codes:
+            head += " Some videos could not fit under your /maxcap limit."
         if not omitted and not failed:
             head += " I could not verify whether the source contains additional media."
         return f"{head}\n{link}"

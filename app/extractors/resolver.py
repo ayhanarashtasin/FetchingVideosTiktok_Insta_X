@@ -27,6 +27,7 @@ from app.core.contracts import Platform
 from app.core.deadline import Deadline
 from app.core.errors import BotError, ErrorCode
 from app.core.net_guard import PinnedResolver, Resolver, tuned_socket_factory
+from app.core.retry import parse_retry_after
 from app.core.url_validator import UrlKind, ValidatedUrl, validate_resolved, validate_url
 
 MAX_REDIRECTS = 5
@@ -126,6 +127,13 @@ class ShortLinkResolver:
                 headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
             ) as resp:
                 status = resp.status
+                if status == 429:
+                    raise BotError(
+                        ErrorCode.RATE_LIMITED,
+                        "short link returned HTTP 429",
+                        reason="http_429",
+                        retry_after=parse_retry_after(resp.headers.get("Retry-After")),
+                    )
                 location = resp.headers.get("Location")
         except BotError:
             raise
@@ -139,8 +147,6 @@ class ShortLinkResolver:
             raise BotError(ErrorCode.DOWNLOAD_TIMEOUT, "short link request failed", reason="network") from None
         if status in _REDIRECT_STATUSES and location:
             return location
-        if status == 429:
-            raise BotError(ErrorCode.RATE_LIMITED, "short link: 429")
         if status in {401, 403}:
             raise BotError(ErrorCode.ACCESS_RESTRICTED, f"short link: {status}")
         if status in {404, 410}:

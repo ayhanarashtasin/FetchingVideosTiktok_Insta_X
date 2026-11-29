@@ -23,7 +23,7 @@ def test_documented_defaults():
     assert s.default_delivery_mode is DeliveryMode.MEDIA
     assert s.private_chat_only is True
     assert s.public_access is False
-    assert (s.max_concurrent_jobs, s.max_active_jobs_per_user, s.max_queue_size) == (2, 1, 10)
+    assert (s.max_concurrent_jobs, s.max_active_jobs_per_user, s.max_queue_size) == (2, 1, 40)
     assert s.max_items_per_job == 30
     assert s.extraction_timeout_seconds == 120
     assert s.upload_timeout_seconds == 600
@@ -212,7 +212,7 @@ def test_env_example_loads_and_is_not_startable_as_is():
     """The shipped example documents every default, but must never be usable unedited."""
     s = Settings(_env_file=REPO / ".env.example")
     assert s.allowed_user_ids == [123456789]
-    assert s.max_queue_size == 10
+    assert s.max_queue_size == 40
     assert s.local_bot_api_url == "http://127.0.0.1:8081"
     assert s.worker_url == "http://127.0.0.1:8090"
     assert s.worker_host == "127.0.0.1"

@@ -185,7 +185,11 @@ def test_remux_candidates():
             "network",
         ),
         ("ERROR: [TikTok] 1: There is no video in this post", ErrorCode.EXTRACTOR_CHANGED, "no_video"),
-        ("ERROR: [TikTok] 1: Your IP address is blocked from accessing this post", ErrorCode.RATE_LIMITED, None),
+        (
+            "ERROR: [TikTok] 1: Your IP address is blocked from accessing this post",
+            ErrorCode.ACCESS_RESTRICTED,
+            "tiktok_post_unavailable",
+        ),
         ("Please complete the CAPTCHA to continue", ErrorCode.RATE_LIMITED, "challenge"),
         ("failed to solve the challenge", ErrorCode.RATE_LIMITED, "challenge"),
         ("something totally unexpected", ErrorCode.EXTRACTOR_CHANGED, None),

@@ -75,6 +75,39 @@ async def test_short_links_are_resolved_before_discovery(app):
     assert req.original_url == "https://vm.tiktok.com/ZMabcdEfg/"  # attribution keeps what the user sent
 
 
+@pytest.mark.parametrize("cancel_job", [True, False], ids=["cancelled", "unconfirmed-media"])
+async def test_unused_x_screenshot_is_cancelled_before_workspace_cleanup(app, monkeypatch, cancel_job):
+    started = asyncio.Event()
+    workspace_at_stop = []
+    screenshots_sent = []
+    app.extractor.block = asyncio.Event()
+    app.deliverer.outcome = DeliveryOutcome(confirmed_positions=[0], unknown_positions=[1], completeness="partial")
+
+    async def prepare(job, post_id, workspace):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            workspace_at_stop.append(workspace.is_dir())
+
+    async def send(job, image):
+        screenshots_sent.append(image)
+
+    monkeypatch.setattr(app.deliverer, "prepare_post_screenshot", prepare, raising=False)
+    monkeypatch.setattr(app.deliverer, "deliver_post_screenshot", send, raising=False)
+    await app.feed(message_update(GOOD))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    if cancel_job:
+        await app.feed(message_update("/cancel"))
+    else:
+        app.extractor.block.set()
+    await app.drain()
+    job = job_of(app)
+    assert job.state is (JobState.CANCELLED if cancel_job else JobState.DELIVERY_UNKNOWN)
+    assert workspace_at_stop == [True] and not (app.settings.work_dir / job.id).exists()
+    assert not screenshots_sent
+
+
 # --- failures ----------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize(
     ("error", "expected_text"),
@@ -130,6 +163,50 @@ async def test_a_long_platform_rate_limit_is_reported_not_slept_through(tmp_path
         assert "about 120 min" in messages.final_text(a.notifier.finals[0][1])
     finally:
         await a.shutdown()
+
+
+@pytest.mark.parametrize(("retry_after", "cooldown"), [(None, 60), (120, 120)])
+async def test_tiktok_rate_limit_pauses_only_tiktok_without_retrying(tmp_path, monkeypatch, retry_after, cooldown):
+    first = "https://www.tiktok.com/@u/video/7300000000000000000"
+    next_post = "https://www.tiktok.com/@u/video/7300000000000000001"
+    short_link = "https://vm.tiktok.com/ZMabcdEfg/"
+    extractor = FakeExtractor(plan=[BotError(ErrorCode.RATE_LIMITED, retry_after=retry_after), 1])
+    app = await build_app(tmp_path, extractor=extractor)
+    try:
+        await app.feed(message_update("\n".join([first, next_post, short_link, GOOD])))
+        await app.drain()
+
+        reports = [report for _, report in app.notifier.finals]
+        for report in reports[:3]:
+            assert report.state is JobState.FAILED and report.error.code is ErrorCode.RATE_LIMITED
+            assert cooldown - 1 < report.error.retry_after <= cooldown
+            assert "TikTok is limiting requests" in messages.final_text(report)
+        assert reports[3].state is JobState.COMPLETED
+        assert [request.original_url for request in extractor.seen_requests] == [first, GOOD]
+        assert extractor.resolve_calls == 0 and app.sleeps == []
+
+        monkeypatch.setattr(app.runner, "_tiktok_retry_at", 0.0)
+        await app.feed(message_update(next_post))
+        await app.drain()
+        assert app.notifier.finals[-1][1].state is JobState.COMPLETED
+        assert extractor.seen_requests[-1].original_url == next_post
+    finally:
+        await app.shutdown()
+
+
+async def test_an_unavailable_tiktok_post_does_not_pause_the_next_tiktok(tmp_path):
+    first = "https://www.tiktok.com/@u/video/7300000000000000000"
+    second = "https://www.tiktok.com/@u/video/7300000000000000001"
+    extractor = FakeExtractor(plan=[BotError(ErrorCode.ACCESS_RESTRICTED, reason="tiktok_post_unavailable"), 1])
+    app = await build_app(tmp_path, extractor=extractor)
+    try:
+        await app.feed(message_update(f"{first}\n{second}"))
+        await app.drain()
+        assert [report.state for _, report in app.notifier.finals] == [JobState.FAILED, JobState.COMPLETED]
+        assert [request.original_url for request in extractor.seen_requests] == [first, second]
+        assert app.sleeps == []
+    finally:
+        await app.shutdown()
 
 
 @pytest.mark.parametrize("access", [Access.RESTRICTED, Access.UNKNOWN])

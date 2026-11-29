@@ -15,24 +15,31 @@ import os
 import subprocess
 import sys
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from app.bot import messages
 from app.bot.keyboards import original_data
-from app.core.contracts import DeliveryMode, JobState, Platform
+from app.core.contracts import DeliveryMode, ItemKind, JobState, Platform
+from app.extractors.direct_download import DirectDownloadUnavailable
+from app.extractors.local import LocalExtractionBackend
+from app.media.probe import probe_audio_file, probe_file
 from app.services.cleanup import WorkspaceManager
 from app.services.health import evaluate_health, read_heartbeat
-from app.storage.db import Database
+from app.storage.db import CachedMediaItem, CachedPost, Database
 from tests.conftest import requires_ffmpeg
 from tests.e2e import OWNER, start_e2e
 from tests.fake_telegram import FakeTelegramServer
+from tests.fake_tools import fixture as tool_fixture
 
 pytestmark = requires_ffmpeg
 
 IG_POST = "https://www.instagram.com/p/ABCdef12345/"
 TT_VIDEO = "https://www.tiktok.com/@someuser/video/7300000000000000000"
+TT_PHOTO = "https://www.tiktok.com/@someuser/photo/7300000000000000000"
+X_POST = "https://x.com/someuser/status/1700000000000000000"
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -50,6 +57,96 @@ def media_group(server, index=-1):
     items = call.json("media")
     uploads = [call.files[i["media"].removeprefix("attach://")] for i in items]
     return call, items, uploads
+
+
+def is_screenshot(call):
+    return any(name == "x-post.png" for name, _ in call.files.values())
+
+
+@pytest.mark.parametrize("scenario", ["mp3", "cached", "aac", "silent", "bad_audio", "missing_slide", "send_failure"])
+async def test_tiktok_soundtrack_is_optional_and_always_follows_a_verified_single_photo(tmp_path, media, scenario):
+    music_url = "https://cdn.example.invalid/sound"
+    source = media.audio_only_mp3
+    if scenario == "aac":
+        source = media.audio_only_m4a
+    elif scenario == "bad_audio":
+        source = media.mp4_h264_silent
+    audio_requests = []
+
+    class SoundtrackCDN:
+        async def download_many(self, targets, workspace, deadline, *, max_file_bytes=None):
+            if len(targets) != 1 or targets[0].url != music_url:
+                raise DirectDownloadUnavailable("use the gallery-dl fixture for photos")
+            (photo,) = e.server.calls_of("sendPhoto")
+            assert photo.reply and photo.reply["photo"], "do not start the soundtrack before the photo is delivered"
+            audio_requests.append(targets[0].url)
+            target = targets[0]
+            target.dest.write_bytes(source.read_bytes())
+            return {target.key: target.dest}
+
+        async def aclose(self):
+            pass
+
+    async def factory(settings, tools):
+        return LocalExtractionBackend(settings, runner=tools, downloader=SoundtrackCDN())
+
+    def seed_photo_cache(settings):
+        if scenario == "cached":
+            with closing(Database(settings.db_path)) as db:
+                db.migrate()
+                db.put_media_cache(
+                    CachedPost(Platform.TIKTOK, TT_PHOTO.rsplit("/", 1)[-1], DeliveryMode.MEDIA, 1, [
+                        CachedMediaItem(0, ItemKind.PHOTO, "photo", "old-photo-file-id", 320, 240),
+                    ]), ttl_seconds=60,
+                )  # fmt: skip
+
+    e = await start_e2e(tmp_path, before_start=seed_photo_cache, extractor_factory=factory)
+    try:
+        payload = tool_fixture("gd_tiktok_photo_1")
+        directory = payload[0][1]
+        if scenario != "silent":
+            directory["music"] = {"playUrl": music_url}
+        if scenario == "missing_slide":
+            directory["imagePost"]["images"] *= 2
+        if scenario == "send_failure":
+            e.server.fail("sendAudio", 400, "Bad Request: unsupported audio")
+        e.tools.gd_dump(TT_PHOTO, payload)
+        e.tools.gd_files(TT_PHOTO, {1: media.jpg})
+
+        await e.say(TT_PHOTO, message_id=50)
+        await e.idle()
+        (job,) = e.jobs()
+        (photo,) = e.server.calls_of("sendPhoto")
+        assert "reply_markup" not in photo.fields
+        assert (job["state"], job["delivered_count"], job["expected_count"]) == (
+            ("PARTIAL", 1, 2) if scenario == "missing_slide" else ("COMPLETED", 1, 1)
+        )
+        if scenario == "cached":
+            assert photo.fields["photo"] == "old-photo-file-id" and not photo.files
+
+        sends = e.server.calls_of("sendAudio")
+        if scenario in {"silent", "missing_slide", "bad_audio"}:
+            assert sends == []
+            assert audio_requests == ([music_url] if scenario == "bad_audio" else [])
+            return
+        assert audio_requests == [music_url]
+        (audio,) = sends
+        assert "caption" not in audio.fields
+        name, data = next(iter(audio.files.values()))
+        assert name == "tiktok_soundtrack.mp3"
+        if scenario == "aac":
+            path = tmp_path / name
+            path.write_bytes(data)
+            info = await probe_audio_file(path)
+            assert info.format_name == info.codec == "mp3"
+        else:
+            assert data == media.audio_only_mp3.read_bytes()
+        if scenario == "send_failure":
+            assert audio.reply is None and json.loads(job["result_message_ids"]) == [photo.reply["message_id"]]
+        else:
+            assert json.loads(job["result_message_ids"]) == [photo.reply["message_id"], audio.reply["message_id"]]
+    finally:
+        await e.stop()
 
 
 # ============================================================================== the happy path
@@ -72,7 +169,7 @@ async def test_a_carousel_travels_from_a_telegram_message_to_byte_exact_uploads(
     (job,) = app.jobs()
     group, items, uploads = media_group(s)
     assert [i["type"] for i in items] == ["photo", "video", "photo"]  # source order and types preserved
-    assert items[0]["caption"] == f"{IG_POST}\n240p/120p/100p\nOriginal files: /orig_{job['id']}"
+    assert items[0]["caption"] == IG_POST
     assert "caption" not in items[1]
     assert items[1]["supports_streaming"] is True and (items[1]["width"], items[1]["height"]) == (160, 120)
     # The bytes that crossed HTTP are the bytes that were downloaded (nothing recompressed or reordered):
@@ -84,14 +181,40 @@ async def test_a_carousel_travels_from_a_telegram_message_to_byte_exact_uploads(
     assert s.calls[-1].method == "deleteMessage"  # success removes the status message
 
 
-async def test_original_files_button_refetches_and_sends_the_same_items_as_documents(tmp_path, media):  # AT14 / AT23
+@pytest.mark.parametrize(
+    ("platform", "target", "url", "fixture_name"),
+    [
+        (Platform.X, "x", X_POST, "gd_twitter_4_photos"),
+        (Platform.INSTAGRAM, "ig", IG_POST, "gd_instagram_photo"),
+        (Platform.TIKTOK, "tiktok", TT_PHOTO, "gd_tiktok_photo_1"),
+    ],
+)
+async def test_platform_button_commands_control_fresh_and_cached_photo_results(
+    tmp_path, media, platform, target, url, fixture_name, x_screenshot_stub
+):
     e = await start_e2e(tmp_path)
+
+    async def set_button(enabled, message_id):
+        verb = "enable" if enabled else "disable"
+        before = len(e.server.calls_of("sendMessage"))
+        await e.say(f"/{verb} {target}", message_id=message_id)
+        reply = messages.original_button_text(platform, enabled)
+        await e.server.wait_for(
+            lambda: any(call.fields["text"] == reply for call in e.server.calls_of("sendMessage")[before:])
+        )
+
     try:
-        e.tools.gd_dump(IG_POST, "gd_instagram_photo")
-        e.tools.gd_files(IG_POST, {1: media.jpg})
-        await e.say(IG_POST, message_id=50)
+        payload = tool_fixture(fixture_name)
+        if platform is Platform.X:
+            payload = payload[:2]
+            payload[0][-1]["count"] = payload[1][-1]["count"] = 1
+        else:
+            await set_button(True, message_id=49)
+        e.tools.gd_dump(url, payload)
+        e.tools.gd_files(url, {1: media.jpg})
+        await e.say(url, message_id=50)
         await e.idle()
-        photo = e.server.calls_of("sendPhoto")[-1]
+        photo = e.server.calls_of("sendPhoto")[0]
         data = json.loads(photo.fields["reply_markup"])["inline_keyboard"][0][0]["callback_data"]
 
         await e.tap(data, cq_id="cbq-1")
@@ -109,35 +232,169 @@ async def test_original_files_button_refetches_and_sends_the_same_items_as_docum
             and second["state"] == "COMPLETED"
         )
         assert e.tools.calls_to("gallery_dl")  # the source was re-fetched, never reconstructed from a Telegram file_id
+
+        for number, enabled in enumerate((False, True), start=2):
+            await set_button(enabled, message_id=50 + number * 2)
+            await e.say(url, message_id=51 + number * 2)
+            await e.server.wait_for(
+                lambda count=number: sum(not is_screenshot(c) for c in e.server.calls_of("sendPhoto")) == count
+            )
+            await e.idle()
+            cached_photo = [c for c in e.server.calls_of("sendPhoto") if not is_screenshot(c)][-1]
+            assert not cached_photo.files and cached_photo.fields["photo"] == photo.reply["photo"][-1]["file_id"]
+            assert ("reply_markup" in cached_photo.fields) is enabled
+        if platform is Platform.X:
+            assert x_screenshot_stub == [X_POST.rsplit("/", 1)[-1]] * 4
+            photo_calls = e.server.calls_of("sendPhoto")
+            assert [is_screenshot(call) for call in photo_calls] == [False, True, True, False, True, False, True]
+        else:
+            assert not x_screenshot_stub
     finally:
         await e.stop()
 
 
-async def test_album_original_command_refetches_and_sends_documents(app, media):
-    await app.say(IG_POST, message_id=50)
-    await app.idle()
-    _, items, _ = media_group(app.server)
-    cmd = items[0]["caption"].splitlines()[-1].removeprefix("Original files: ")
-    assert cmd.startswith("/orig_")
+async def test_maxcap_compresses_x_video_and_keeps_capped_and_uncapped_cache_entries_separate(
+    tmp_path, media, x_screenshot_stub
+):
+    limit = 5_000_000
+    source = tmp_path / "source.mp4"
+    clip = media.mp4_h264_aac.read_bytes()
+    # A valid MP4 free-space box gives exact test sizes without generating a large fixture with FFmpeg.
+    padding = limit + 1 - len(clip)
+    source.write_bytes(clip + padding.to_bytes(4, "big") + b"free" + bytes(padding - 8))
+    before = await probe_file(source)
+    post_text = "The linked video 🚀\nRead <this> & follow the source."
+    e = await start_e2e(tmp_path)
+    try:
+        payload = tool_fixture("gd_twitter_video")
+        payload[0][-1]["content"] = post_text
+        e.tools.gd_dump(X_POST, payload)
+        e.tools.gd_files(X_POST, {1: source})
 
-    await app.say(cmd, message_id=51)
-    await app.server.wait_for(lambda: len(app.server.calls_of("sendDocument")) == 2)
-    await app.idle()
+        async def send_video(number):
+            await e.say(X_POST, message_id=100 + number)
+            await e.server.wait_for(lambda: len(e.server.calls_of("sendVideo")) == number, timeout=15)
+            await e.idle()
+            return e.server.calls_of("sendVideo")[-1]
 
-    docs = app.server.calls_of("sendDocument")
-    (vid,) = app.server.calls_of("sendVideo")
-    assert [
-        next(iter(docs[0].files.values()))[1],
-        next(iter(vid.files.values()))[1],
-        next(iter(docs[1].files.values()))[1],
-    ] == [media.jpg.read_bytes(), media.mp4_h264_aac.read_bytes(), media.png.read_bytes()]
-    assert len(app.server.calls_of("sendMediaGroup")) == 1  # documents/video don't add another link message
-    first, second = app.jobs()
-    assert (
-        second["parent_job_id"] == first["id"]
-        and second["delivery_mode"] == "original"
-        and second["state"] == "COMPLETED"
-    )
+        uncapped = await send_video(1)
+        assert next(iter(uncapped.files.values()))[1] == source.read_bytes()
+        await e.say("/maxcap 5MB", message_id=120)
+        await e.server.wait_for(
+            lambda: any(
+                call.fields["text"] == messages.video_cap_text(limit) for call in e.server.calls_of("sendMessage")
+            )
+        )
+        capped = await send_video(2)
+        ((_, data),) = capped.files.values()
+        assert 0 < len(data) <= limit
+        output = tmp_path / "received.mp4"
+        output.write_bytes(data)
+        after = await probe_file(output)
+        assert (after.container, after.video_codec, after.audio_codec) == ("mp4", "h264", "aac")
+        assert abs(after.duration_seconds - before.duration_seconds) <= 0.5
+
+        cached = await send_video(3)
+        assert not cached.files and cached.fields["video"] == capped.reply["video"]["file_id"]
+        await e.say("/maxcap off", message_id=121)
+        await e.server.wait_for(
+            lambda: any(
+                call.fields["text"] == messages.video_cap_text(None) for call in e.server.calls_of("sendMessage")
+            )
+        )
+        normal = await send_video(4)
+        assert not normal.files and normal.fields["video"] == uncapped.reply["video"]["file_id"]
+        assert normal.fields["video"] != cached.fields["video"]
+        assert [job["video_cap_bytes"] for job in e.jobs()] == [None, limit, limit, None]
+
+        deliveries = [call for call in e.server.calls if call.method == "sendVideo" or is_screenshot(call)]
+        assert [call.method for call in deliveries] == ["sendVideo", "sendPhoto"] * 4
+        assert all(call.fields["caption"] == X_POST for call in deliveries[::2])
+        assert all(
+            next(iter(call.files.values())) == ("x-post.png", media.png.read_bytes()) and "caption" not in call.fields
+            for call in deliveries[1::2]
+        )
+        assert all(call.fields.get("text") != post_text for call in e.server.calls_of("sendMessage"))
+        assert x_screenshot_stub == [X_POST.rsplit("/", 1)[-1]] * 4
+        assert all(job["delivered_count"] == 1 for job in e.jobs())
+    finally:
+        await e.stop()
+
+
+async def test_x_screenshot_can_render_before_telegram_confirms_the_video(tmp_path, media, monkeypatch):
+    e = await start_e2e(tmp_path)
+    capture_ready = asyncio.Event()
+    confirm_video = asyncio.Event()
+    original_result = e.server._result
+
+    async def capture(post_id, workspace, **kwargs):
+        assert post_id == X_POST.rsplit("/", 1)[-1]
+        image = media.png.read_bytes()
+        capture_ready.set()
+        return image
+
+    async def result(method, call):
+        if method == "sendVideo":
+            await confirm_video.wait()
+        return await original_result(method, call)
+
+    monkeypatch.setattr("app.services.telegram_sender.capture_x_post", capture)
+    monkeypatch.setattr(e.server, "_result", result)
+    try:
+        e.tools.gd_dump(X_POST, "gd_twitter_video")
+        e.tools.gd_files(X_POST, {1: media.mp4_h264_aac})
+        await e.say(X_POST, message_id=50)
+        await e.server.wait_for(lambda: len(e.server.calls_of("sendVideo")) == 1)
+        (video,) = e.server.calls_of("sendVideo")
+        await asyncio.wait_for(capture_ready.wait(), timeout=5)
+        assert video.reply is None
+        assert not e.server.calls_of("sendPhoto")
+
+        confirm_video.set()
+        await e.idle()
+        (screenshot,) = e.server.calls_of("sendPhoto")
+        assert is_screenshot(screenshot)
+        (job,) = e.jobs()
+        assert job["delivered_count"] == 1
+        assert json.loads(job["result_message_ids"]) == [video.reply["message_id"], screenshot.reply["message_id"]]
+    finally:
+        confirm_video.set()
+        await e.stop()
+
+
+async def test_x_album_button_is_on_the_final_link_and_refetches_the_originals(tmp_path, media):
+    e = await start_e2e(tmp_path)
+    try:
+        e.tools.gd_dump(X_POST, "gd_twitter_mixed")
+        e.tools.gd_files(X_POST, {1: media.jpg, 2: media.mp4_h264_aac, 3: media.png})
+        await e.say(X_POST, message_id=50)
+        await e.idle()
+        _, items, _ = media_group(e.server)
+        assert all("caption" not in item for item in items)
+        link = e.server.calls_of("sendMessage")[-1]
+        assert link.fields["text"] == X_POST
+        button = link.json("reply_markup")["inline_keyboard"][0][0]
+        assert button["text"] == "Original files"
+        await e.tap(button["callback_data"], cq_id="album-original")
+        await e.server.wait_for(lambda: len(e.server.calls_of("sendDocument")) == 2)
+        await e.idle()
+
+        docs = e.server.calls_of("sendDocument")
+        (vid,) = e.server.calls_of("sendVideo")
+        assert [
+            next(iter(docs[0].files.values()))[1],
+            next(iter(vid.files.values()))[1],
+            next(iter(docs[1].files.values()))[1],
+        ] == [media.jpg.read_bytes(), media.mp4_h264_aac.read_bytes(), media.png.read_bytes()]
+        assert len(e.server.calls_of("sendMediaGroup")) == 1
+        first, second = e.jobs()
+        assert (
+            second["parent_job_id"] == first["id"]
+            and second["delivery_mode"] == "original"
+            and second["state"] == "COMPLETED"
+        )
+    finally:
+        await e.stop()
 
 
 async def test_a_single_video_is_sent_with_sendvideo(tmp_path, media):  # AT01
@@ -150,7 +407,7 @@ async def test_a_single_video_is_sent_with_sendvideo(tmp_path, media):  # AT01
         await e.say(f"look {TT_VIDEO}?is_from_webapp=1", message_id=9)
         await e.idle()
         (video,) = e.server.calls_of("sendVideo")
-        assert video.fields["caption"] == f"{TT_VIDEO}\n120p"  # query stripped + resolution, no extra words
+        assert video.fields["caption"] == TT_VIDEO
         assert (video.fields["width"], video.fields["height"], video.fields["supports_streaming"]) == (
             "160",
             "120",
@@ -166,7 +423,7 @@ async def test_a_single_video_is_sent_with_sendvideo(tmp_path, media):  # AT01
         await e.idle()
         resend = e.server.calls_of("sendVideo")[-1]
         assert resend.fields["video"] == video.reply["video"]["file_id"] and not resend.files
-        assert resend.fields["caption"] == f"{TT_VIDEO}\n120p"
+        assert resend.fields["caption"] == TT_VIDEO
         assert len(e.tools.calls_to("yt_dlp")) == 2  # repeat hit the pre-extraction file_id cache (no 2nd yt-dlp run)
     finally:
         await e.stop()
@@ -210,11 +467,20 @@ async def test_public_access_delivers_to_unlisted_users_in_their_own_chats(tmp_p
         await e.stop()
 
 
-async def test_multiple_links_are_refused_politely(app):  # AT25
-    await app.say(f"{IG_POST} https://x.com/a/status/1700000000000", message_id=4)
-    await app.server.wait_for(lambda: app.server.calls_of("sendMessage"))
-    assert app.server.calls_of("sendMessage")[0].fields["text"] == "Please send one link at a time."
-    assert app.jobs() == [] and app.tools.calls == []
+async def test_batch_sends_each_posts_media_in_link_order(app, media):
+    app.tools.yt_info(TT_VIDEO, "ytdlp_tiktok_video")
+    app.tools.yt_file(TT_VIDEO, media.mp4_h264_aac)
+    await app.say(f"{IG_POST}\n{TT_VIDEO}", message_id=4)
+    await app.idle()
+
+    sends = [call for call in app.server.calls if call.method in {"sendMediaGroup", "sendVideo"}]
+    assert [call.method for call in sends] == ["sendMediaGroup", "sendVideo"]
+    assert sends[0].json("media")[0]["caption"].startswith(IG_POST)
+    assert sends[1].fields["caption"].startswith(TT_VIDEO)
+    assert [(job["original_url"], job["state"]) for job in app.jobs()] == [
+        (IG_POST, "COMPLETED"),
+        (TT_VIDEO, "COMPLETED"),
+    ]
 
 
 async def test_a_redelivered_update_creates_one_job(app):  # AT22
@@ -268,26 +534,35 @@ async def test_a_telegram_400_on_an_album_falls_back_to_documents_losslessly(app
 # ============================================================================== cancellation / restart / shutdown
 def slow_tools(e2e, seconds=30):
     original = e2e.tools.run
+    started = asyncio.Event()
 
     async def slow(*args, **kwargs):
         if "gallery_dl" in args[0]:
+            started.set()
             await asyncio.sleep(seconds)
         return await original(*args, **kwargs)
 
     e2e.tools.run = slow
+    return started
 
 
 async def test_cancel_stops_the_job_cleans_up_and_sends_no_media(app):  # AT19
-    slow_tools(app)
+    started = slow_tools(app)
     await app.say(IG_POST, message_id=50)
+    await asyncio.wait_for(started.wait(), timeout=5)
     await app.server.wait_for(
-        lambda: any(c.fields.get("text") == "Fetching media..." for c in app.server.calls_of("sendMessage"))
+        lambda: any(c.fields.get("text") == messages.FETCHING for c in app.server.calls_of("sendMessage"))
     )
-    await asyncio.sleep(0.3)
     await app.say("/cancel", message_id=51)
+    await app.server.wait_for(
+        lambda: any(c.fields.get("text") == "Cancelled." for c in app.server.calls_of("editMessageText"))
+    )
     await app.idle()
-    texts = [c.fields.get("text") for c in app.server.calls if c.method in {"sendMessage", "editMessageText"}]
-    assert "Cancelling..." in texts and texts[-1] == "Cancelled."
+    (status,) = app.server.calls_of("sendMessage")
+    (final,) = app.server.calls_of("editMessageText")
+    assert status.fields["text"] == messages.FETCHING
+    assert final.fields["message_id"] == str(status.reply["message_id"])
+    assert final.fields["text"] == "Cancelled."
     assert app.jobs()[0]["state"] == "CANCELLED" and not app.server.calls_of("sendMediaGroup")
     assert list(app.settings.work_dir.glob("*")) == []
 
@@ -385,8 +660,8 @@ async def test_tiktok_and_instagram_non_native_videos_transcode_and_send_inline(
         videos = e.server.calls_of("sendVideo")
         assert len(videos) == 2
         assert e.server.calls_of("sendDocument") == []
-        assert videos[0].fields["caption"] == f"{TT_VIDEO}\n120p"
-        assert videos[1].fields["caption"] == f"{ig_reel}\n120p"
+        assert videos[0].fields["caption"] == TT_VIDEO
+        assert videos[1].fields["caption"] == ig_reel
         for call in videos:
             assert (call.fields["width"], call.fields["height"], call.fields["supports_streaming"]) == (
                 "160",

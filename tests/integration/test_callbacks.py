@@ -24,11 +24,11 @@ async def app(tmp_path):
     await a.shutdown()
 
 
-async def finished_job(app, *, owner=OWNER, message_id=7, plan=None):
+async def finished_job(app, *, owner=OWNER, message_id=7, plan=None, url=GOOD):
     """Run a job to a terminal state and return its record."""
     if plan is not None:
         app.extractor.plan = list(plan)
-    await app.feed(message_update(GOOD, user_id=owner, message_id=message_id))
+    await app.feed(message_update(url, user_id=owner, message_id=message_id))
     await app.drain()
     return app.db.get_job(app.notifier.acks[-1])
 
@@ -49,6 +49,26 @@ async def test_original_button_starts_an_original_mode_job_linked_to_its_parent(
     assert child.request_key == "cbq-1" and child.original_url == GOOD
     assert app.db.get_job(parent.id).state is JobState.COMPLETED  # the earlier result is untouched
     assert app.extractor.seen_requests[-1].delivery_mode is DeliveryMode.ORIGINAL  # re-fetches the source
+
+
+@pytest.mark.parametrize(
+    ("url", "target"),
+    [
+        (GOOD, "x"),
+        ("https://www.instagram.com/p/ABCdef12345/", "ig"),
+        ("https://www.tiktok.com/@user/photo/7300000000000000000", "tiktok"),
+    ],
+)
+async def test_original_actions_respect_the_current_preference_for_their_platform(app, url, target):
+    parent = await finished_job(app, url=url)
+    await app.feed(message_update(f"/enable {target}"))
+    await app.feed(message_update(f"/disable {target}"))
+    error_text = messages.original_button_disabled(parent.platform)
+    await app.feed(callback_update(original_data(parent.id)))
+    assert alerts(app)[-1].text == error_text
+    await app.feed(message_update(f"/orig_{parent.id}"))
+    assert app.session.texts()[-1] == error_text
+    assert len(app.notifier.acks) == 1
 
 
 async def test_duplicate_callback_event_does_not_start_a_second_job(app):  # AT22

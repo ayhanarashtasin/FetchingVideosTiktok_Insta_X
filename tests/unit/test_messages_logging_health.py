@@ -101,7 +101,7 @@ def test_unknown_outcome_never_claims_success():
 
 def test_help_documents_the_required_topics():
     h = messages.HELP_TEXT.lower()
-    for needle in ("stor", "original files", "/settings", "/cancel", "never reduce"):
+    for needle in ("stor", "original files", "/settings", "/cancel", "/maxcap 5mb", "/maxcap off", "screenshot"):
         assert needle in h
 
 

@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import sys
+from contextlib import closing
 
 import pytest
 
-from app.core.contracts import DeliveryMode, JobState
+from app.core.contracts import DeliveryMode, ItemKind, JobState, Platform
 from app.core.errors import ErrorCode, IllegalTransitionError
-from app.storage.db import Database, ReserveOutcome
+from app.storage.db import MIGRATIONS_DIR, CachedMediaItem, CachedPost, Database, ReserveOutcome, iso
 from tests.helpers import Clock, make_job
 
 
@@ -29,9 +31,41 @@ def db(clock):
 
 def test_migrations_apply_once(clock):
     d = Database(":memory:", clock=clock)
-    assert d.migrate() == ["001_initial.sql", "002_media_cache.sql"]
+    assert d.migrate() == [
+        "001_initial.sql",
+        "002_media_cache.sql",
+        "003_original_button_preferences.sql",
+        "004_original_button_platforms.sql",
+        "005_video_caps_and_post_text.sql",
+    ]
     assert d.migrate() == []  # idempotent
     d.close()
+
+
+def test_platform_button_preferences_preserve_the_old_x_choice_and_persist(tmp_path, clock, monkeypatch):
+    path = tmp_path / "bot.sqlite3"
+    old_migrations = tmp_path / "old_migrations"
+    old_migrations.mkdir()
+    for migration in sorted(MIGRATIONS_DIR.glob("*.sql"))[:3]:
+        shutil.copyfile(migration, old_migrations / migration.name)
+    with closing(Database(path, clock=clock)) as d:
+        with monkeypatch.context() as previous:
+            previous.setattr("app.storage.db.MIGRATIONS_DIR", old_migrations)
+            d.migrate()
+        d._conn.execute("INSERT INTO original_button_preferences (owner_id, enabled) VALUES (1, 0)")
+        d.set_delivery_mode(1, DeliveryMode.MEDIA)
+        assert d.migrate() == ["004_original_button_platforms.sql", "005_video_caps_and_post_text.sql"]
+        assert not d.original_button_enabled(1, Platform.X) and d.original_button_enabled(2, Platform.X)
+        assert not d.original_button_enabled(1, Platform.INSTAGRAM)
+        assert not d.original_button_enabled(1, Platform.TIKTOK)
+        d.set_original_button_enabled(1, Platform.INSTAGRAM, True)
+        d.set_original_button_enabled(1, Platform.TIKTOK, True)
+        d.set_original_button_enabled(1, Platform.TIKTOK, False)
+    with closing(Database(path, clock=clock)) as d:
+        assert d.original_button_enabled(1, Platform.INSTAGRAM)
+        assert not d.original_button_enabled(2, Platform.INSTAGRAM)
+        assert not d.original_button_enabled(1, Platform.TIKTOK) and not d.original_button_enabled(1, Platform.X)
+        assert d.get_delivery_mode(1, DeliveryMode.ORIGINAL) is DeliveryMode.MEDIA
 
 
 def test_file_database_uses_wal_and_restricted_permissions(tmp_path, clock):
@@ -45,6 +79,44 @@ def test_file_database_uses_wal_and_restricted_permissions(tmp_path, clock):
         assert os.stat(path.parent).st_mode & 0o077 == 0
     assert d.check_writable()
     d.close()
+
+
+def test_video_cap_migration_preserves_uncapped_cache_and_stores_the_new_rendition(tmp_path, clock, monkeypatch):
+    path = tmp_path / "bot.sqlite3"
+    old_migrations = tmp_path / "old_migrations"
+    old_migrations.mkdir()
+    for migration in sorted(MIGRATIONS_DIR.glob("*.sql"))[:4]:
+        shutil.copyfile(migration, old_migrations / migration.name)
+    tid = "1700000000000000000"
+    key = (Platform.X, tid, DeliveryMode.MEDIA)
+    cap = 5_000_000
+    newer = CachedPost(
+        *key,
+        expected_count=1,
+        items=[CachedMediaItem(0, ItemKind.VIDEO, "video", "capped-file", size_bytes=cap)],
+        video_cap_bytes=cap,
+    )
+    with closing(Database(path, clock=clock)) as d:
+        with monkeypatch.context() as previous:
+            previous.setattr("app.storage.db.MIGRATIONS_DIR", old_migrations)
+            d.migrate()
+        d._conn.execute(
+            "INSERT INTO media_cache VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (*key, 1, '[{"position":0,"kind":"video","send_as":"video","file_id":"old-file"}]',
+             iso(clock()), "9999-01-01T00:00:00.000000Z"),
+        )  # fmt: skip
+        assert d.migrate() == ["005_video_caps_and_post_text.sql"]
+        d.put_media_cache(newer, ttl_seconds=60)
+        d.set_video_cap(1, cap)
+    with closing(Database(path, clock=clock)) as d:
+        legacy = d.get_media_cache(*key)
+        assert legacy.items[0].file_id == "old-file"
+        assert not legacy.fits_video_cap(cap)
+        assert d.get_media_cache(*key, cap) == newer
+        assert d.get_video_cap(1) == cap and d.get_video_cap(2) is None
+        clock.advance(seconds=61)
+        d.purge_expired()
+        assert d.get_media_cache(*key) == legacy and d.get_media_cache(*key, cap) is None
 
 
 def test_reserve_accepts_then_dedupes_then_limits_per_user(db):

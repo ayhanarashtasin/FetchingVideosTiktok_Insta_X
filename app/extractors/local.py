@@ -12,9 +12,18 @@ import logging
 from pathlib import Path
 
 from app.config import Settings
-from app.core.contracts import Access, ExtractionRequest, ExtractionResult, ItemKind, Platform, PostManifest, PostType
+from app.core.contracts import (
+    Access,
+    ExtractionRequest,
+    ExtractionResult,
+    ItemKind,
+    Platform,
+    PostManifest,
+    PostType,
+    Soundtrack,
+)
 from app.core.deadline import Deadline
-from app.core.errors import BotError
+from app.core.errors import BotError, ErrorCode
 from app.core.url_validator import ValidatedUrl, parse_hosts_config
 from app.extractors.base import DirectUrlItem, ExtractionContext, PlatformAdapter, telegram_url_cap
 from app.extractors.direct_download import DirectMediaDownloader
@@ -124,6 +133,9 @@ class LocalExtractionBackend:
         results = await asyncio.gather(
             *(self.downloader.probe_size(c.url, deadline) for c in candidates), return_exceptions=True
         )
+        for result in results:
+            if isinstance(result, BotError) and result.code is ErrorCode.RATE_LIMITED:
+                raise result
         if any(isinstance(r, BotError) for r in results):
             return None  # unsafe/unresolvable CDN host: let fetch() report it through the normal path
         for r in results:
@@ -207,7 +219,7 @@ class LocalExtractionBackend:
             max_total_bytes=self.settings.max_temp_bytes_per_job,
             max_items=self.settings.max_items_per_job,
         )
-        # Ensure Media-mode videos are Telegram-playable: lossless remux first, else H.264/AAC transcode.
+        # Prepare for playback or honor the explicit per-video cap in a single encoding stage.
         assets = await prepare_assets(
             result.assets,
             mode=request.delivery_mode,
@@ -215,9 +227,21 @@ class LocalExtractionBackend:
             runner=self.runner,
             min_free_bytes=self.settings.min_free_disk_bytes,
             max_file_bytes=self.settings.file_cap_bytes,
+            video_cap_bytes=request.video_cap_bytes,
             deadline=deadline,
         )
         return result.model_copy(update={"assets": assets})
+
+    async def fetch_soundtrack(
+        self, request: ExtractionRequest, workspace: Path, deadline: Deadline, *, max_bytes: int
+    ) -> Soundtrack | None:
+        fetch = getattr(self.adapters.get(request.platform), "fetch_soundtrack", None)
+        if fetch is None:
+            return None
+        return await fetch(
+            request, workspace, deadline,
+            max_bytes=min(max_bytes, self.settings.file_cap_bytes, self.settings.max_temp_bytes_per_job),
+        )  # fmt: skip
 
     async def health(self) -> bool:
         return True  # in-process: nothing to be unreachable

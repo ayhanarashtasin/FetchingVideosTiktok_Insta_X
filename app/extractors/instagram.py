@@ -317,14 +317,14 @@ class InstagramAdapter:
     ) -> FetchOutcome:
         item = found.manifest.items[0]
         path, choice, processing, note = await fetch_ytdlp_video(
-            self.ctx,
+            self.ctx.for_download(request),
             request.extraction_url,
             item.candidate_formats,
             found.yt_sources,
             found.yt_info_json,
             workspace,
             deadline,
-            mode=request.delivery_mode,
+            mode=request.source_merge_mode,
             duration=found.yt_duration,
             hint="reel",
             session_supported=True,
@@ -346,7 +346,7 @@ class InstagramAdapter:
         match = _POST_CODE.search(request.extraction_url)
         shortcode = match.group("code") if match else None
         return await fetch_via_gallerydl(
-            self.ctx,
+            self.ctx.for_download(request),
             found,
             request.extraction_url,
             workspace,
@@ -355,7 +355,7 @@ class InstagramAdapter:
             use_cookies=found.use_cookies,
             hint=found.hint or "post",
             session_supported=True,
-            mode=request.delivery_mode,
+            mode=request.source_merge_mode,
             # Stories have no yt-dlp fallback: its story extractor returns the whole reel, so matching
             # the right entry would be guesswork.
             ytdlp_id_matches=None if (found.hint == "story" or shortcode is None) else (lambda i: i == shortcode),

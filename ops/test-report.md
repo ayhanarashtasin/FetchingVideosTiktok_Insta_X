@@ -38,7 +38,7 @@ Every row's **live / device status is _not run_** unless stated.
 
 | ID | Scenario | Offline | Evidence (tests) | Live / device |
 | --- | --- | --- | --- | --- |
-| AT01 | TikTok short video URL | pass | `test_p01_tiktok_video_picks_the_highest_resolution_source`; `test_a_single_item_carries_the_caption_and_the_button_itself`; `test_original_files_button_refetches_and_sends_the_same_items_as_documents` | not run |
+| AT01 | TikTok short video URL | pass | `test_p01_tiktok_video_picks_the_highest_resolution_source`; `test_a_single_item_carries_the_caption_and_the_button_itself`; `test_tiktok_and_instagram_non_native_videos_transcode_and_send_inline` | not run |
 | AT02 | TikTok photo post, several slides | pass | `test_p02_tiktok_photo_post_returns_the_source_photos_in_order_without_the_audio_track`; `test_p02_a_single_tiktok_photo_is_a_photo_not_a_carousel`; `test_p02_post_declaring_more_images_than_listed_is_partial_with_the_missing_position` | not run |
 | AT03 | Instagram single photo | pass | `test_p03_instagram_single_photo`; `test_a_rejected_native_photo_is_resent_once_as_a_document_losslessly` | not run |
 | AT04 | Instagram Reel | pass | `test_p04_instagram_reel_is_merged_from_the_best_video_and_audio_tracks`; `test_p04_instagram_video_post_via_gallerydl`; `test_reel_falls_back_to_gallerydl_when_ytdlp_cannot_handle_it`; `test_p04_a_reel_that_resolves_to_a_photo_is_a_preview_stand_in_and_is_refused`; `test_incompatible_video_goes_as_a_document_not_transcoded` | not run |
@@ -62,7 +62,7 @@ Every row's **live / device status is _not run_** unless stated.
 | AT22 | Duplicate update / callback | pass | `test_duplicate_telegram_update_makes_one_job_and_one_ack`; `test_duplicate_event_does_not_create_a_second_job`; `test_concurrent_submissions_for_one_user_accept_exactly_one`; `test_duplicate_callback_event_does_not_start_a_second_job` | not run |
 | AT23 | Original-files button after expiry | pass | `test_expired_metadata_blocks_the_button_without_promising_retrieval`; `test_unknown_job_id_is_reported_as_expired` | not run |
 | AT24 | Expired metadata / failed downloads cleaned per policy | pass | `test_ttl_purge_removes_expired_urls_and_deliveries`; `test_purge_never_deletes_an_active_job`; `test_recovery_interrupts_dead_jobs_removes_orphans_and_purges_expired`; `test_startup_sweep_removes_every_job_shaped_directory_and_nothing_else`; `test_release_removes_files_and_is_idempotent` | not run on the VPS |
-| AT25 | Multiple links in one message | pass | `test_multiple_links_are_refused_politely`; `test_multiple_links_ask_for_one_at_a_time`; `test_supported_plus_unrelated_url_is_still_multiple` | not run |
+| AT25 | Ordered batches of up to 20 links per message | pass | `test_batch_sends_each_posts_media_in_link_order`; `test_batch_link_limit`; `test_batch_reports_invalid_and_failed_links_and_delivers_the_rest_in_order` | not run |
 | AT26 | Android and iOS native view | **not run** | Only the inputs to it are tested offline: plain-text captions with no `parse_mode` (`test_no_request_to_telegram_ever_carries_a_parse_mode`) and the exact `Original link: <url>` line | **not run - needs a mobile client** (playback, rendering, clickable links) |
 
 ## Load and limit checks (T06.7)
@@ -77,8 +77,7 @@ Every row's **live / device status is _not run_** unless stated.
 | Large file | planner/sender/fake-server rules above; real uploads are T01.8 / T01.9 (owner) |
 | Process restart | `test_startup_recovery_marks_dead_jobs_removes_orphans_and_notifies`; `test_shutdown_interrupts_a_running_job_cleans_up_and_closes_cleanly` |
 
-These are automated limit checks with a stubbed extractor and fake Telegram, not a throughput benchmark on real
-platforms; sizing for the VPS must still be measured (`ops/deploy.md`).
+These automated checks verify limits with a stubbed extractor and fake Telegram.
 
 ## What the offline checks prove, and what they do not
 

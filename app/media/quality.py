@@ -20,6 +20,8 @@ FALLBACK_SELECTOR = "bv*+ba/b"
 # Telegram's native player: H.264 (+ HEVC where the client allows) with AAC/MP3 in MP4/MOV.
 NATIVE_AUDIO_CODECS = frozenset({"aac", "mp3"})
 NATIVE_CONTAINERS = frozenset({"mp4", "mov"})
+# No capped encode needs to decode more pixels than required for this output envelope.
+CAPPED_VIDEO_MAX_EDGE = 854
 
 
 def native_video_codecs(*, native_hevc: bool = False) -> frozenset[str]:

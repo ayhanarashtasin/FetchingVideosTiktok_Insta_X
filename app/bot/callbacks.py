@@ -126,6 +126,11 @@ def trigger_follow_up(
     eligible = (job.state in _ORIGINAL_ELIGIBLE) if original else retry_allowed(job)
     if not eligible:
         return FollowUpOutcome(error_text=messages.NOT_RETRYABLE, alert=True)
+    if original:
+        if job.delivery_mode is not DeliveryMode.MEDIA:
+            return FollowUpOutcome(error_text=messages.ACTION_NOT_ALLOWED, alert=True)
+        if not ctx.db.original_button_enabled(job.owner_id, job.platform):
+            return FollowUpOutcome(error_text=messages.original_button_disabled(job.platform), alert=True)
     try:
         validated = validate_url(job.original_url, extra_hosts=ctx.extra_hosts)  # never trust stored data blindly
     except BotError:
@@ -140,6 +145,7 @@ def trigger_follow_up(
         mode=mode,
         request_key=request_key,
         parent_job_id=job.id,
+        video_cap_bytes=job.video_cap_bytes,
     )
     return FollowUpOutcome(result=result)
 

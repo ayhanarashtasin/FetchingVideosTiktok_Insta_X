@@ -77,6 +77,8 @@ class TelegramNotifier:
     async def finish(self, job: JobRecord, report: FinalReport) -> None:
         st = self._state(job.id)
         text = messages.final_text(report)
+        if text is not None and report.batch is not None:
+            text = f"Link {report.batch.number} of {report.batch.total}: {text}"
         keyboard = retry_keyboard(job.id) if report.retry_offered else None
         async with st.lock:
             try:

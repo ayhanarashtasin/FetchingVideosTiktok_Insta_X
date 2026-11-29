@@ -165,6 +165,56 @@ async def test_parallel_byte_range_download_is_bit_identical_and_concurrent(tmp_
         await srv.stop()
 
 
+async def test_parallel_download_rejects_a_range_from_a_different_representation(tmp_path):
+    class ChangedSizeServer(_MediaBenchServer):
+        async def _handle(self, request):
+            response = await super()._handle(request)
+            if response.status == 206 and not request.headers["Range"].startswith("bytes=0-"):
+                span, _, size = response.headers["Content-Range"].partition("/")
+                response.headers["Content-Range"] = f"{span}/{int(size) + 1}"
+            return response
+
+    srv = await ChangedSizeServer({"/video.mp4": b"video" * 250_000}).start()
+    dl = _loopback_downloader()
+    try:
+        dest = tmp_path / "out.mp4"
+        with pytest.raises(DirectDownloadUnavailable, match="range response did not match"):
+            await dl.download_many([DirectTarget(1, f"{srv.base_url}/video.mp4", dest)], tmp_path, Deadline(10))
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        await dl.aclose()
+        await srv.stop()
+
+
+async def test_redirected_download_keeps_origin_headers_only_on_the_original_origin(tmp_path):
+    class HeaderRecordingServer(_MediaBenchServer):
+        def __init__(self, payloads):
+            super().__init__(payloads)
+            self.received = []
+
+        async def _handle(self, request):
+            self.received.append((request.headers.get("Authorization"), request.headers.get("Cookie")))
+            return await super()._handle(request)
+
+    blob = b"video" * 250_000
+    origin = await HeaderRecordingServer({}).start()
+    destination = await HeaderRecordingServer({"/video.mp4": blob}).start()
+    origin.redirects.update({"/start.mp4": "/next.mp4", "/next.mp4": f"{destination.base_url}/video.mp4"})
+    dl = _loopback_downloader()
+    try:
+        dest = tmp_path / "out.mp4"
+        target = DirectTarget(1, f"{origin.base_url}/start.mp4", dest, {"Authorization": "sample", "Cookie": "test=1"})
+        await dl.download_many([target], tmp_path, Deadline(10))
+        assert dest.read_bytes() == blob
+        assert origin.received == [("sample", "test=1")] * 2
+        assert len(destination.received) > 1  # includes the additional range requests
+        assert all(values == (None, None) for values in destination.received)
+    finally:
+        await dl.aclose()
+        await destination.stop()
+        await origin.stop()
+
+
 async def test_direct_download_handles_non_range_servers_and_416_retry(tmp_path):
     blob = b"MP4DATA" * 4000
     srv = await _MediaBenchServer({"/plain.mp4": blob, "/no_range.mp4": blob}, support_range=False).start()
@@ -640,7 +690,7 @@ async def test_x_oversized_top_variant_falls_back_fast_to_next_variant_with_capt
         assert all(rng == f"bytes=0-{RANGE_FIRST_BYTES - 1}" for _, rng in hits_1080)
 
         plan = plan_delivery(result.assets, mode=DeliveryMode.MEDIA, caps=Caps(9_500_000, cap), url=x_url)
-        assert plan.steps[0].caption == f"{x_url}\n120p"
+        assert plan.steps[0].caption == x_url
         assert not plan.button_on_media and not plan.button_on_link
     finally:
         await backend.aclose()
@@ -648,7 +698,8 @@ async def test_x_oversized_top_variant_falls_back_fast_to_next_variant_with_capt
 
 
 @requires_ffmpeg
-async def test_tiktok_oversized_top_variant_skips_by_filesize_and_notes_lower_variant(tmp_path, media, make_settings):
+@pytest.mark.parametrize("video_cap", [None, 5_000_000])
+async def test_tiktok_oversized_top_variant_skips_by_filesize(tmp_path, media, make_settings, video_cap):
     small_video = media.mp4_h264_aac.read_bytes()
     cap = 10_000_000
     srv = await _MediaBenchServer({"/540p.mp4": small_video}, support_range=True).start()
@@ -686,14 +737,18 @@ async def test_tiktok_oversized_top_variant_skips_by_filesize_and_notes_lower_va
             extraction_url=v.extraction_url,
             platform=v.platform,
             post_hint=v.post_hint,
+            video_cap_bytes=video_cap,
         )
         manifest = await backend.discover(req, ws, Deadline(30))
         result = await backend.fetch(req, manifest, ws, Deadline(30))
         (asset,) = result.assets
         assert asset.source_format == "h264_540p_1"
         assert asset.local_path.read_bytes() == small_video
-        assert asset.quality_note == "Sent 576p (720p source exceeded 10 MB Telegram limit)"
+        assert asset.quality_note == (
+            "Sent 576p (720p source exceeded 10 MB Telegram limit)" if video_cap is None else None
+        )
         assert all(path != "/720p_never_requested.mp4" for path, _ in srv.hits)
+        assert not any("libx264" in argv for argv in fake.calls)
     finally:
         await backend.aclose()
         await srv.stop()
@@ -729,18 +784,6 @@ async def test_all_variants_over_cap_fail_fast_with_file_too_large(tmp_path, mak
         assert [c for c in fake.calls_to("yt_dlp") if "-f" in c] == [], "must not download when every variant > cap"
     finally:
         await backend.aclose()
-
-
-def test_caption_with_resolution_preserves_exact_url_even_near_limit():
-    from app.media.delivery_plan import CAPTION_LIMIT, caption_for
-
-    url = "https://x.com/u/status/123"
-    assert caption_for(url, ["720p"]) == f"{url}\n720p"
-
-    # When URL alone fits <= 1024 but URL + resolution would overflow, keep exact URL untouched (never truncate).
-    long_url = "https://x.com/u/status/" + "1" * (CAPTION_LIMIT - len("https://x.com/u/status/") - 2)
-    assert len(long_url) <= CAPTION_LIMIT
-    assert caption_for(long_url, ["720p"]) == long_url
 
 
 @requires_ffmpeg
@@ -1193,6 +1236,13 @@ async def test_x_fast_api_fxtwitter_and_syndication_fallback_skip_gallerydl(tmp_
         assert fake.calls_to("gallery_dl") == [] and fake.calls_to("yt_dlp") == [], (
             "fast_api path must skip gallery-dl and yt-dlp completely"
         )
+        capped_dir = tmp_path / "capped"
+        capped_dir.mkdir()
+        capped = req.model_copy(update={"job_id": uuid.uuid4(), "video_cap_bytes": len(video_bytes)})
+        manifest = await backend.discover(capped, capped_dir, Deadline(30))
+        fit = await backend.fetch(capped, manifest, capped_dir, Deadline(30))
+        assert fit.assets[0].local_path.read_bytes() == video_bytes
+        assert not any("libx264" in argv for argv in fake.calls)
 
         # 2. FxTwitter 500 -> falls back to X Syndication cleanly and extracts photo.
         routes[f"/someuser/status/{tid}"] = (500, {})
@@ -1243,7 +1293,7 @@ async def test_media_cache_hit_skips_extraction_and_stale_file_id_self_heals(tmp
         assert len(e.tools.calls_to("gallery_dl")) == 2
         second = e.server.calls_of("sendPhoto")[1]
         assert second.fields["photo"] == first_fid and not second.files
-        assert second.fields["caption"] == f"{ig_url}\n240p"
+        assert second.fields["caption"] == ig_url
 
         # 3rd send: Telegram rejects the stale cached file_id (400) -> evicts cache & extracts fresh!
         e.server.fail("sendPhoto", 400, "Bad Request: wrong file identifier", times=1)
@@ -1288,8 +1338,10 @@ async def test_direct_telegram_url_delivery_skips_download_and_falls_back_on_400
         # 3. Ambiguous 500 on direct URL -> DELIVERY_UNKNOWN, NO fallback replay!
         e.server.fail("sendVideo", 500, "Internal Server Error", times=10)
         await e.say(x_url, message_id=3)
+        await e.server.wait_for(lambda: len(e.server.calls_of("sendVideo")) >= 4)
         await e.idle()
         assert e.jobs()[-1]["state"] == "DELIVERY_UNKNOWN"
+        assert len(e.server.calls_of("sendVideo")) == 4
         assert len(e.tools.calls_to("gallery_dl")) == 4  # discover only; download fallback MUST NOT run!
     finally:
         await e.stop()
@@ -1384,7 +1436,9 @@ async def test_direct_url_candidates_skip_url_send_over_telegram_fetch_limit(mak
 
 
 @requires_ffmpeg
-async def test_e2e_oversized_video_skips_doomed_url_attempt_and_small_one_still_uses_it(tmp_path, media):
+async def test_e2e_oversized_video_skips_doomed_url_attempt_and_small_one_still_uses_it(
+    tmp_path, media, x_screenshot_stub
+):
     from tests.e2e import start_e2e
 
     x_url = "https://x.com/someuser/status/1700000000000000000"
@@ -1413,6 +1467,10 @@ async def test_e2e_oversized_video_skips_doomed_url_attempt_and_small_one_still_
         second = e.server.calls_of("sendVideo")[1]
         assert second.fields["video"].startswith("https://") and not second.files
         assert stub.probed == ["https://pbs.example.invalid/1.mp4"] * 2
+        assert [c.method for c in e.server.calls if c.method in {"sendVideo", "sendPhoto"}] == [
+            "sendVideo", "sendPhoto", "sendVideo", "sendPhoto",
+        ]  # fmt: skip
+        assert x_screenshot_stub == [x_url.rsplit("/", 1)[-1]] * 2
     finally:
         await e.stop()
 

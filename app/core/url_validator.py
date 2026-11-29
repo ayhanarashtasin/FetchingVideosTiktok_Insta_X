@@ -6,7 +6,7 @@ third-party URLs.
 
 Design rules enforced here:
 
-* exactly one http(s) URL per message (embedded in text is fine);
+* each http(s) URL is validated independently; callers that need one URL use `parse_message_url`;
 * exact-host allowlist (never substring/suffix checks), no userinfo, no nonstandard ports,
   no IP literals, ASCII hosts only (blocks homograph spoofing), no control chars/backslashes;
 * only individual item paths are accepted - profiles, Highlights, hashtags, Story trays etc.
@@ -58,7 +58,8 @@ _CANONICAL_HOST = {
 _URL_TOKEN = re.compile(r"https?://[^\s<>\"'`“”‘’«»]+", re.IGNORECASE)
 _TRAILING = ".,;:!?"
 
-_TT_ITEM = re.compile(r"^/@(?P<user>[A-Za-z0-9_.\-]{1,64})/(?P<kind>video|photo)/(?P<id>\d{6,25})/?$")
+# TikTok share redirects can leave the username empty while retaining the exact post ID.
+_TT_ITEM = re.compile(r"^/@(?P<user>[A-Za-z0-9_.\-]{0,64})/(?P<kind>video|photo)/(?P<id>\d{6,25})/?$")
 _TT_SHORT_PATH = re.compile(r"^/(?P<code>[A-Za-z0-9]{5,32})/?$")
 _TT_T_SHORT = re.compile(r"^/t/(?P<code>[A-Za-z0-9]{5,32})/?$")
 
@@ -108,17 +109,27 @@ def _strip_trailing(token: str) -> str:
     return token
 
 
-def find_urls(text: str, entity_urls: Iterable[str] = ()) -> list[str]:
-    """All distinct http(s) URLs found in message text plus any Telegram entity URLs."""
-    found: list[str] = []
-    for token in _URL_TOKEN.findall(text or ""):
-        cleaned = _strip_trailing(token)
-        if cleaned:
-            found.append(cleaned)
-    for extra in entity_urls:
-        if extra:
-            found.append(extra.strip())
-    return list(dict.fromkeys(found))
+def find_urls(
+    text: str,
+    entity_urls: Iterable[str] = (),
+    *,
+    text_links: Iterable[tuple[int, str]] = (),
+) -> list[str]:
+    """All distinct URLs in appearance order; Telegram `text_links` use UTF-16 offsets."""
+    text = text or ""
+    hidden = list(text_links)
+    if hidden:
+        positioned = [
+            (len(text[: match.start()].encode("utf-16-le")) // 2, _strip_trailing(match.group()))
+            for match in _URL_TOKEN.finditer(text)
+        ]
+        positioned.extend(hidden)
+        positioned.sort(key=lambda link: link[0])
+        found = [url.strip() for _, url in positioned]
+    else:
+        found = [_strip_trailing(token) for token in _URL_TOKEN.findall(text)]
+    found.extend(url.strip() for url in entity_urls if url)
+    return list(dict.fromkeys(url for url in found if url))
 
 
 def parse_hosts_config(pairs: Iterable[str]) -> dict[str, Platform]:
@@ -217,7 +228,7 @@ def _validate_tiktok(original: str, host: str, path: str, canonical: str) -> Val
             UrlKind.POST,
             m["kind"],
             m["id"],
-            m["user"],
+            m["user"] or None,
         )
     raise _unsupported("tiktok path is not an individual video/photo post", "tiktok_path")
 

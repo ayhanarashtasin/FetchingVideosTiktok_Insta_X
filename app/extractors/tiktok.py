@@ -3,9 +3,8 @@
 * Fast path: single-GET TikTok web rehydration JSON (`FastApiClient.discover_tiktok`) for both
   public video posts and photo-mode posts, with clean fallback to `yt-dlp` / `gallery-dl`.
 * Video (`/video/<id>`): yt-dlp - best format, merged losslessly if needed.
-* Photo mode (`/photo/<id>`): gallery-dl, returning the SOURCE photos in order. The audio track and
-  covers that gallery-dl can emit are switched off and filtered again by file type, so a slideshow
-  is never fabricated and an audio-only item is never sent as if it were a photo.
+* Photo mode (`/photo/<id>`): gallery-dl, returning the SOURCE photos in order. Soundtracks and
+  covers are kept out of the photo list. A verified single-photo post may have a separate soundtrack.
 * Fallback between the two happens only when the target turns out to be of the other kind
   (`no_video` / unsupported); never for access, auth, rate-limit or challenge errors.
 * Every path verifies that the extractor returned the REQUESTED post id.
@@ -20,12 +19,14 @@ from typing import Any, cast
 
 from app.core.contracts import (
     Access,
+    DeliveryMode,
     ExtractionRequest,
     ItemDescriptor,
     ItemKind,
     Platform,
     PostManifest,
     PostType,
+    Soundtrack,
 )
 from app.core.deadline import Deadline
 from app.core.errors import BotError, ErrorCode
@@ -43,7 +44,11 @@ from app.extractors.base import (
     map_downloads,
     try_direct_gallerydl,
 )
+from app.extractors.direct_download import DirectDownloadUnavailable, DirectTarget, FileTooLargeDirect
+from app.extractors.fast_api import TIKTOK_REFERER, TIKTOK_USER_AGENT, tiktok_soundtrack_urls
+from app.media.prepare import prepare_soundtrack
 from app.media.quality import select_format
+from app.services.subprocess_runner import SubprocessRunner
 
 _POST_ID = re.compile(r"/(?:video|photo)/(\d{6,25})(?:/|$)")
 GD_OPTIONS = {"audio": "false", "covers": "false", "subtitles": "false"}
@@ -128,6 +133,7 @@ class TikTokAdapter:
                 urls={p.num - 1: (p.url, p.extension) for p in fast.photos},
                 direct_telegram_ok=True,  # TikTok photo CDN (p16/p19) verified HTTP 200/206 without Referer/Cookie
                 hint="photo",
+                soundtrack_urls=fast.soundtrack_urls,
             )
 
         try:
@@ -236,7 +242,7 @@ class TikTokAdapter:
         manifest = PostManifest(
             platform=Platform.TIKTOK,
             post_id=post_id,
-            post_type=(PostType.VIDEO if not photos else (PostType.PHOTO if len(items) == 1 else PostType.CAROUSEL)),
+            post_type=PostType.VIDEO if not photos else (PostType.PHOTO if expected == 1 else PostType.CAROUSEL),
             access=Access.PERMITTED_PUBLIC,
             expected_count=expected,
             count_verified=verified and not warned,
@@ -246,30 +252,70 @@ class TikTokAdapter:
         all_direct_photos = (
             bool(photos) and len(photos) == len(items) and all(i.url and i.scheme != "ytdl" for i in items)
         )
+        download_nums = {i.num - 1: i.num for i in items}
+        # Gallery-dl numbers photos from 1 but saves a single video with num=0.
+        # Keep its manifest position at 0 while matching the actual 000.ext download.
+        if manifest.post_type is PostType.VIDEO and len(dump.files) == 1:
+            raw_num = dump.files[0].get("num")
+            if type(raw_num) is int and raw_num == 0:
+                download_nums[0] = raw_num
         return Discovered(
             manifest,
             "gallerydl",
-            nums={i.num - 1: i.num for i in items},
+            nums=download_nums,
             schemes={i.num - 1: i.scheme for i in items},
             urls={i.num - 1: (i.url, i.extension) for i in items if i.url},
             direct_telegram_ok=all_direct_photos,
             hint="photo",
+            soundtrack_urls=tiktok_soundtrack_urls(directory.get("music")) if manifest.is_verified_single_photo else (),
         )
 
     # ------------------------------------------------------------------ fetch
     async def fetch(
         self, request: ExtractionRequest, manifest: PostManifest, workspace: Path, deadline: Deadline
     ) -> FetchOutcome:
-        found = self.cache.take(request.job_id)
+        found = self.cache.peek(request.job_id)
         if found is None:  # worker restarted between discover and fetch: ask again
             await self.discover(request, workspace, deadline)
-            found = self.cache.take(request.job_id)
+            found = self.cache.peek(request.job_id)
             assert found is not None
+        # Keep single-photo metadata until the photo has been sent, even when it has no music.
+        if request.delivery_mode is not DeliveryMode.MEDIA or not found.manifest.is_verified_single_photo:
+            self.cache.take(request.job_id)
         if found.source == "fast_tiktok":
             return await self._fetch_fast_tiktok(request, found, workspace, deadline)
         if found.source == "ytdlp":
             return await self._fetch_ytdlp(request, found, workspace, deadline)
         return await self._fetch_gallerydl(request, found, workspace, deadline)
+
+    async def fetch_soundtrack(
+        self, request: ExtractionRequest, workspace: Path, deadline: Deadline, *, max_bytes: int
+    ) -> Soundtrack | None:
+        downloader = self.ctx.downloader
+        if downloader is None or request.delivery_mode is not DeliveryMode.MEDIA or max_bytes <= 0:
+            return None
+        found = self.cache.take(request.job_id)
+        if found is None:
+            # A Telegram photo cache hit has no discovery state. Verify current source count and music.
+            await self.discover(request, workspace, deadline)
+            found = self.cache.take(request.job_id)
+            assert found is not None
+        if not found.manifest.is_verified_single_photo or found.manifest.post_id != post_id_of(request.extraction_url):
+            return None
+
+        for url in found.soundtrack_urls:
+            target = DirectTarget(
+                0, url, workspace / "soundtrack.source", {"Referer": TIKTOK_REFERER, "User-Agent": TIKTOK_USER_AGENT}
+            )
+            try:
+                files = await downloader.download_many([target], workspace, deadline, max_file_bytes=max_bytes)
+            except (DirectDownloadUnavailable, FileTooLargeDirect):
+                continue
+            return await prepare_soundtrack(
+                files[0], deadline, max_bytes=max_bytes, min_free_bytes=self.ctx.min_free_bytes,
+                runner=self.ctx.runner or SubprocessRunner(),
+            )  # fmt: skip
+        return None
 
     async def _fetch_fast_tiktok(
         self, request: ExtractionRequest, found: Discovered, workspace: Path, deadline: Deadline
@@ -290,6 +336,8 @@ class TikTokAdapter:
                     skipped_media_warning=manifest.skipped_media_warning,
                 )
             fallback = await self._discover_gallerydl(request, post_id, workspace, deadline)
+            if request.delivery_mode is DeliveryMode.MEDIA and fallback.soundtrack_urls:
+                self.cache.put(request.job_id, fallback)
             return await self._fetch_gallerydl(request, fallback, workspace, deadline)
 
         fast_ctx = dataclasses.replace(self.ctx, ytdlp=cast(Any, _NoSubprocessYtDlp()))
@@ -310,14 +358,14 @@ class TikTokAdapter:
     ) -> FetchOutcome:
         item = found.manifest.items[0]
         path, choice, processing, note = await fetch_ytdlp_video(
-            ctx or self.ctx,
+            (ctx or self.ctx).for_download(request),
             request.extraction_url,
             item.candidate_formats,
             found.yt_sources,
             found.yt_info_json,
             workspace,
             deadline,
-            mode=request.delivery_mode,
+            mode=request.source_merge_mode,
             duration=found.yt_duration,
             hint="video",
         )

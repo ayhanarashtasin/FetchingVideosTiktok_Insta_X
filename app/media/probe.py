@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import shutil
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ from pathlib import Path
 
 from app.core.contracts import ItemKind
 from app.core.errors import BotError, ErrorCode
-from app.services.subprocess_runner import ProcessRunner, SubprocessRunner, sanitized_env
+from app.services.subprocess_runner import ProcessResult, ProcessRunner, SubprocessRunner, sanitized_env
 
 _IMAGE_FORMATS = {
     "image2": "jpeg",
@@ -66,6 +67,13 @@ class ProbeInfo:
     pix_fmt: str | None
     has_audio: bool
     sha256: str | None
+
+
+@dataclass(frozen=True)
+class AudioProbeInfo:
+    format_name: str
+    codec: str
+    duration_seconds: float
 
 
 def _sha256(path: Path) -> str:
@@ -158,26 +166,17 @@ def parse_probe(data: dict, path: Path, size: int) -> ProbeInfo:
     )
 
 
-async def probe_file(
+async def _run_probe(
     path: Path,
     *,
-    runner: ProcessRunner | None = None,
-    ffprobe: str | None = None,
-    timeout: float = 30.0,
-    compute_hash: bool = True,
-) -> ProbeInfo:
-    """Probe one local file. Never raises anything but BotError(MEDIA_INVALID/DOWNLOAD_TIMEOUT)."""
-    path = Path(path)
-    try:
-        size = path.stat().st_size
-    except OSError:
-        raise BotError(ErrorCode.MEDIA_INVALID, "file missing") from None
-    if size == 0:
-        raise BotError(ErrorCode.MEDIA_INVALID, "empty file")
+    runner: ProcessRunner | None,
+    ffprobe: str | None,
+    timeout: float,
+) -> ProcessResult:
     exe = ffprobe or shutil.which("ffprobe")
     if not exe:
         raise BotError(ErrorCode.EXTRACTOR_CHANGED, "ffprobe is not installed")
-    probe_coro = (runner or SubprocessRunner()).run(
+    return await (runner or SubprocessRunner()).run(
         [
             exe,
             "-v",
@@ -195,21 +194,64 @@ async def probe_file(
         timeout=timeout,
         max_stdout=2_000_000,
     )
+
+
+def _probe_json(result: ProcessResult) -> dict:
+    if result.timed_out:
+        raise BotError(ErrorCode.DOWNLOAD_TIMEOUT, "ffprobe timed out")
+    if result.returncode != 0:
+        raise BotError(ErrorCode.MEDIA_INVALID, f"ffprobe rejected the file: {result.stderr_text()[-200:]}")
+    try:
+        return json.loads(result.stdout_text())
+    except ValueError:
+        raise BotError(ErrorCode.MEDIA_INVALID, "ffprobe output was not JSON") from None
+
+
+async def probe_audio_file(path: Path, *, runner: ProcessRunner | None = None, timeout: float = 30.0) -> AudioProbeInfo:
+    """Accept an audio track with optional cover art, but no playable video stream."""
+    data = _probe_json(await _run_probe(path, runner=runner, ffprobe=None, timeout=timeout))
+    audio = None
+    for stream in data.get("streams") or []:
+        if stream.get("codec_type") == "video" and not (stream.get("disposition") or {}).get("attached_pic"):
+            raise BotError(ErrorCode.MEDIA_INVALID, "soundtrack contains a video stream")
+        if stream.get("codec_type") == "audio" and audio is None:
+            audio = stream
+    if not audio or not audio.get("codec_name"):
+        raise BotError(ErrorCode.MEDIA_INVALID, "soundtrack has no audio stream")
+    fmt = data.get("format") or {}
+    try:
+        duration = float(fmt.get("duration") or audio.get("duration") or 0)
+    except (TypeError, ValueError):
+        duration = 0
+    if not math.isfinite(duration) or duration <= 0:
+        raise BotError(ErrorCode.MEDIA_INVALID, "soundtrack has no usable duration")
+    return AudioProbeInfo(str(fmt.get("format_name", "")), str(audio["codec_name"]), duration)
+
+
+async def probe_file(
+    path: Path,
+    *,
+    runner: ProcessRunner | None = None,
+    ffprobe: str | None = None,
+    timeout: float = 30.0,
+    compute_hash: bool = True,
+) -> ProbeInfo:
+    """Probe one local photo or video."""
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        raise BotError(ErrorCode.MEDIA_INVALID, "file missing") from None
+    if size == 0:
+        raise BotError(ErrorCode.MEDIA_INVALID, "empty file")
+    probe_coro = _run_probe(path, runner=runner, ffprobe=ffprobe, timeout=timeout)
     if compute_hash and size <= HASH_VIDEO_LIMIT:
         # Overlap disk hashing with ffprobe startup/execution so hashing adds ~0 ms wall time.
         result, digest = await asyncio.gather(probe_coro, asyncio.to_thread(_sha256, path))
     else:
         result = await probe_coro
         digest = None
-    if result.timed_out:
-        raise BotError(ErrorCode.DOWNLOAD_TIMEOUT, "ffprobe timed out")
-    if result.returncode != 0:
-        raise BotError(ErrorCode.MEDIA_INVALID, f"ffprobe rejected the file: {result.stderr_text()[-200:]}")
-    try:
-        data = json.loads(result.stdout_text())
-    except ValueError:
-        raise BotError(ErrorCode.MEDIA_INVALID, "ffprobe output was not JSON") from None
-    info = parse_probe(data, path, size)
+    info = parse_probe(_probe_json(result), path, size)
     if compute_hash and digest is None and info.kind is ItemKind.PHOTO:
         digest = await asyncio.to_thread(_sha256, path)
     if digest is not None:
