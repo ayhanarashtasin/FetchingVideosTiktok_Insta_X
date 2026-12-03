@@ -109,12 +109,12 @@ The final album summary is a separate message because Telegram's media-group API
 | `/start` | Show purpose, supported platforms, example links, and usage notice | Must |
 | `/help` | Explain URLs, Stories, quality modes, and common errors | Must |
 | Paste a URL | Start a download using the current delivery preference | Must |
-| `Original files` | Send source files as documents, avoiding Telegram photo compression | Must |
-| `/settings` | Choose `Media` (default) or `Original files` for future jobs | Must |
+| `Original files` | Request the source files again from a photo result | Must |
+| `/settings` | Choose the video mode (`Media` or `Original files`) and photo option (`Source only` or `Inline photos`) for future jobs | Must |
 | `/cancel` | Cancel an active or queued download where possible; report if already sent | Must |
 | `Retry` | Retry a retryable failed job without repasting the URL | Should |
 
-The `Original files` button is shown in Media mode for successful results within a configurable 24-hour job-metadata window. It may need to fetch the source again, because files are not retained after delivery. If the Story has expired or the source changed, report this clearly; do not promise exact re-delivery. The owner can select Original files mode before downloading a time-sensitive Story. No need to send duplicate attachments by default.
+The `Original files` button can be enabled per platform for Media-mode photo results within a configurable 24-hour job-metadata window. It may need to fetch the source again, because files are not retained locally after delivery. If the Story has expired or the source changed, report this clearly; do not promise exact re-delivery. No need to send duplicate attachments by default.
 
 ## 5. Functional requirements
 
@@ -125,8 +125,8 @@ The `Original files` button is shown in Media mode for successful results within
 | FR-03 | Must | Resolve approved short-link redirects safely, detect the platform, and reject unsupported hosts, paths and unsafe destinations. |
 | FR-04 | Must | Implement every content type P01-P09 and return all available attached items in original order. Do not silently include thumbnails, profile photos, or unrelated posts. |
 | FR-05 | Must | Retrieve highest-quality source representations reasonably available to the permitted session. Keep video audio and original aspect ratio. Do not upscale, strip watermarks, or silently downscale. |
-| FR-06 | Must | Send single photos/videos natively when compatible. Send mixed photo/video groups in ordered batches of 2-10; send a lone remaining item individually. |
-| FR-07 | Must | Support original-file delivery using Telegram documents. For this mode, preserve downloaded photo bytes and video source quality; merging separate streams or remuxing may change container bytes without re-encoding. |
+| FR-06 | Must | Send compatible videos natively. Send photos inline when selected and supported by Telegram. Group contiguous items by send type in source order, with 2-10 items per group. Send lone items individually. |
+| FR-07 | Must | Preserve downloaded photo bytes for source-only and original-file requests. In Original files mode, preserve video source quality unless the user sets a size cap; merging or remuxing may change container bytes without re-encoding. |
 | FR-08 | Must | Attach the exact submitted original URL, not a temporary CDN URL or normalized extraction URL, to each single result and album batch. Provide a final link message below albums. |
 | FR-09 | Must | Support currently accessible individual public Instagram Stories; an ordinary authorized session may be required. Reject restricted, unavailable or expired Stories without bypassing controls. |
 | FR-10 | Must | Send a prompt acknowledgement, provide useful coarse progress, and honor cancel requests. |
@@ -147,12 +147,12 @@ The `Original files` button is shown in Media mode for successful results within
 | Video has separate audio/video streams | Select best compatible source streams and losslessly merge/remux where possible. |
 | Video is already suitable for Telegram playback | Upload natively as a video, with no intentional quality reduction. |
 | Video is not natively playable without re-encoding | Try a compatible lossless remux first; in Media mode fall back to H.264 (`yuv420p`) + AAC `.mp4` transcode for inline playback (else send as a document). |
-| Photo is sent as a native Telegram photo | Preview may be compressed/resized by Telegram; do not label it bit-identical. Offer Original files. |
-| Original files mode | Send as documents; do not intentionally resize or re-encode. Photos preserve downloaded bytes; merged/remuxed video preserves encoded stream quality. |
+| Downloaded photo | Send as an inline photo where possible if selected, otherwise as a Telegram document. |
+| Original files mode | Preserve video quality by default. Merged/remuxed video preserves encoded stream quality. |
 | File exceeds upload limit | Use configured local Bot API if within its limits; otherwise return a clear size error. Never silently reduce resolution. |
 | Carousel contains an unsupported item | Keep the order of deliverable items, identify omissions, and label the result partial. Never report full success if incomplete. |
 
-The official hosted Telegram Bot API documents 10 MB for multipart photo uploads and 50 MB for general files/videos. A self-hosted local Bot API server supports uploads up to 2000 MB. Native photo constraints and codec compatibility still apply. Set safe application thresholds below service ceilings and verify during deployment. Media mode should optimize viewing convenience; Original files mode should optimize fidelity. A quality-reduced preview option can be considered later only with explicit consent.
+The official hosted Telegram Bot API documents a 50 MB limit for uploaded files and videos. A self-hosted local Bot API server supports uploads up to 2000 MB. Set safe application thresholds below service ceilings and verify during deployment. Media mode prepares video for inline viewing; Original files mode prioritizes video fidelity.
 
 ## 7. Security, rights and privacy
 

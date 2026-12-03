@@ -2,8 +2,8 @@
 
 A self-hosted Telegram bot for TikTok, Instagram and X/Twitter that runs **natively** on **Windows** and **Linux VPS**
 (no Docker required). Paste up to **20** post URLs in a private chat to receive the photos and videos in source order with the
-original link and an *Original files* button for byte-exact photo delivery. In Media mode non-native videos are
-losslessly remuxed first (or auto-transcoded to H.264/AAC `.mp4` when needed for inline playback).
+original link. Choose unmodified photo files or inline Telegram photos. In Media mode,
+non-native videos are losslessly remuxed first (or auto-transcoded to H.264/AAC `.mp4` when needed for inline playback).
 The bot keeps the source resolution by default. Use `/maxcap` to opt in to video compression.
 
 Specifications: [PRD](PRD.md) · [Architecture](architecture.md) · [Task plan](tasks.md) · [Dev log](ops/dev-log.md)
@@ -126,9 +126,12 @@ When something misbehaves: [ops/troubleshooting.md](ops/troubleshooting.md).
 
 Send a supported URL in a private chat with the bot, or paste up to 20 links, one per line, in a single message.
 The bot processes a batch in order, reports skipped or failed links by number, and sends each result as it finishes.
-Each queued link counts toward `MAX_QUEUE_SIZE`. `/settings` chooses **Media** (default: photos/videos shown
-in chat) or **Original files** (photos sent as unmodified files). `/cancel` stops your active or queued job,
-including all remaining links in its batch. In Media mode, choose which platforms show the **Original files**
+Each queued link counts toward `MAX_QUEUE_SIZE`. `/settings` chooses **Media** (default: videos prepared
+for inline playback) or **Original files** (source-quality videos). Choose **Inline photos** to view photos in
+chat with the post link. Telegram may resize or compress inline photos. If the image can't be sent inline,
+the bot sends the source file. Choose **Source only** to get photos as unmodified files.
+`/cancel` stops your active or queued job, including all remaining links in its batch.
+In Media mode, choose which platforms show the **Original files**
 button on photo results. Use `/enable ig`, `/enable tiktok`, or `/enable x` to show it, and `/disable ig`,
 `/disable tiktok`, or `/disable x` to hide it. The preference is saved per account and platform. By default,
 the button is on for X and off for Instagram and TikTok. `/enable` and `/disable` without a platform still work for X.
@@ -156,7 +159,7 @@ automatically, you get a Retry button).
 * **Secrets:** Never in logs, Telegram or git (a pre-commit scanner in `.githooks/pre-commit` enforces it); the optional
   Instagram cookies file is copied privately per job inside the throw-away workspace so the original is never modified.
 * **Honesty:** The optional video cap is the only reason the bot re-encodes a video to reduce its size.
-  Photos in Original-files mode are byte-exact; counts and omissions are reported.
+  Source photo files are byte-exact; counts and omissions are reported.
 
 ## Verifying it for real (Owner-Only Live Acceptance)
 

@@ -295,7 +295,7 @@ class JobRunner:
                         code = next(iter(outcome.failure_codes.values()), ErrorCode.UPLOAD_FAILED)
                         ctx.error = BotError(code)
                     return
-                # Stale file_id rejected cleanly before any send: evict and extract fresh.
+                # Unusable file_ids: evict and extract fresh before any media has been sent.
                 self.db.delete_media_cache(job.platform, validated.post_id, job.delivery_mode, cached.video_cap_bytes)
 
         start = time.monotonic()
@@ -495,15 +495,12 @@ class JobRunner:
                     if manifest.post_type is PostType.STORY:
                         ctx.resolved_post_hint = "story"
 
-                    # Optional fast path: let Telegram fetch public cookie-free CDN URLs directly in Media mode.
+                    # Optional fast path: let Telegram fetch eligible videos directly in Media mode.
                     if (
                         not direct_rejected
                         and s.direct_telegram_url
                         and request.delivery_mode is DeliveryMode.MEDIA
-                        and (
-                            request.video_cap_bytes is None
-                            or all(item.kind is ItemKind.PHOTO for item in manifest.items)
-                        )
+                        and request.video_cap_bytes is None
                         and direct_candidates_fn is not None
                         and deliver_direct_fn is not None
                     ):
@@ -518,7 +515,6 @@ class JobRunner:
                             if outcome is not None:
                                 ctx.telegram_s = round(time.monotonic() - tg0, 1)
                                 ctx.expected_count = manifest.expected_count
-                                ctx.single_photo = manifest.is_verified_single_photo
                                 return None, outcome
                             direct_rejected = True
 

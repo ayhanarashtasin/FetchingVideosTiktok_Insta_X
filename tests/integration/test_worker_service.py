@@ -423,15 +423,14 @@ async def test_the_whole_bot_works_unchanged_across_the_worker_boundary(tmp_path
     try:
         await e.say(IG_POST, message_id=50)
         await e.idle()
-        call = e.server.calls_of("sendMediaGroup")[0]
-        items = call.json("media")
-        sent = [call.files[i["media"].removeprefix("attach://")][1] for i in items]
-        assert [i["type"] for i in items] == ["photo", "video", "photo"]
+        calls = [call for call in e.server.calls if call.method in {"sendDocument", "sendVideo"}]
+        assert [call.method for call in calls] == ["sendDocument", "sendVideo", "sendDocument"]
+        sent = [next(iter(call.files.values()))[1] for call in calls]
         assert sent == [media.jpg.read_bytes(), media.mp4_h264_aac.read_bytes(), media.png.read_bytes()]
         (job,) = e.jobs()
         assert job["state"] == "COMPLETED" and job["delivered_count"] == 3
-        assert items[0]["caption"] == IG_POST
-        assert len(e.server.calls_of("sendMessage")) == 1  # only the initial status ack, no closing link message
+        assert all(call.fields["caption"] == IG_POST for call in calls)
+        assert e.server.calls_of("sendMessage")[-1].fields["text"] == IG_POST
         assert tools.calls_to("gallery_dl"), "the extraction really ran inside the worker service"
         assert list(e.settings.work_dir.glob("*")) == []
     finally:

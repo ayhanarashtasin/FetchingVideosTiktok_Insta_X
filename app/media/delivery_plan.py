@@ -3,15 +3,14 @@
 A PURE function: ordered assets in, an ordered send plan out. No I/O, so every rule is testable.
 
 Rules encoded here
-* Original-files mode: photos are documents with bytes preserved.
-* Media mode: a photo is a native photo only if Telegram will accept it as one (size, dimension and
-  aspect-ratio limits, image type); otherwise a document. A video is native only if Telegram's own
-  player will handle it (H.264/AAC in MP4/MOV, see media.quality); otherwise a document.
+* Source-only photos are documents. Send inline photos when selected and they fit Telegram's limits.
+* A video is native only if Telegram's own player will handle it (H.264/AAC in MP4/MOV,
+  see media.quality); otherwise a document.
 * A video above the user's explicit cap after preparation is rejected with VIDEO_CAP_EXCEEDED.
 * A file that exceeds the upload cap even as a document is REJECTED with FILE_TOO_LARGE - it is reported,
   never shrunk.
-* Source order is the send order. The sequence is cut into contiguous runs of one family (photo/video
-  vs document - Telegram forbids mixing them in one album), each run into batches of at most 10;
+* Source order is the send order. The sequence is cut into contiguous runs of one media type,
+  each run into batches of at most 10;
   a batch of one is sent individually (albums need 2-10 items).
 * Attribution uses the submitted URL without query parameters or fragments. TikTok photo carousels
   have one source-link message after their last batch. Photo results can show an optional
@@ -23,6 +22,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import batched, groupby
+from typing import Protocol
 
 from app.core.contracts import DeliveryMode, ItemKind, MediaAsset, Platform
 from app.core.errors import ErrorCode
@@ -30,23 +31,20 @@ from app.media.quality import is_native_video
 
 GROUP_MAX = 10
 CAPTION_LIMIT = 1024  # Telegram: 0-1024 characters after entity parsing
-PHOTO_MAX_DIMENSION_SUM = 10_000  # width + height
-PHOTO_MAX_ASPECT_RATIO = 20
-NATIVE_PHOTO_MIMES = frozenset({"image/jpeg", "image/png", "image/webp"})
 
 
 class SendAs(StrEnum):
-    PHOTO = "photo"
     VIDEO = "video"
+    PHOTO = "photo"
     DOCUMENT = "document"
 
 
 @dataclass(frozen=True)
 class Caps:
-    photo_bytes: int
     file_bytes: int
     native_hevc: bool = False
     video_bytes: int | None = None
+    photo_bytes: int = 0  # zero uses documents for photos
 
 
 @dataclass(frozen=True)
@@ -107,6 +105,12 @@ def caption_for(url: str) -> str | None:
     return clean if len(clean) <= CAPTION_LIMIT else None
 
 
+def fits_inline_photo(size_bytes: int | None, width: int | None, height: int | None, cap: int) -> bool:
+    if not cap or (size_bytes is not None and size_bytes > cap):
+        return False
+    return not (width and height) or (width + height <= 10_000 and max(width, height) <= 20 * min(width, height))
+
+
 def plan_attribution(
     url: str,
     batch_sizes: Sequence[int],
@@ -137,21 +141,8 @@ def plan_attribution(
     )
 
 
-def photo_is_native(asset: MediaAsset, caps: Caps) -> tuple[bool, str | None]:
-    w, h = asset.width or 0, asset.height or 0
-    if asset.mime_type not in NATIVE_PHOTO_MIMES:
-        return False, f"{asset.mime_type} is not accepted as a Telegram photo"
-    if asset.size_bytes > caps.photo_bytes:
-        return False, "larger than Telegram's photo size limit"
-    if w <= 0 or h <= 0 or w + h > PHOTO_MAX_DIMENSION_SUM:
-        return False, "dimensions exceed Telegram's photo limit"
-    if max(w, h) / min(w, h) > PHOTO_MAX_ASPECT_RATIO:
-        return False, "aspect ratio exceeds Telegram's photo limit"
-    return True, None
-
-
-def decide(asset: MediaAsset, mode: DeliveryMode, caps: Caps) -> PlannedItem | Rejected:
-    """Native send, document fallback, or rejection - never a quality reduction."""
+def decide(asset: MediaAsset, caps: Caps) -> PlannedItem | Rejected:
+    """Choose a native video, an unmodified file, or a rejection."""
 
     def reject() -> Rejected:
         return Rejected(
@@ -159,18 +150,14 @@ def decide(asset: MediaAsset, mode: DeliveryMode, caps: Caps) -> PlannedItem | R
             f"{asset.size_bytes} bytes exceeds the {caps.file_bytes}-byte upload limit",
         )  # fmt: skip
 
-    if mode is DeliveryMode.ORIGINAL and asset.kind is ItemKind.PHOTO:
+    if asset.kind is ItemKind.PHOTO:
+        if fits_inline_photo(asset.size_bytes, asset.width, asset.height, min(caps.file_bytes, caps.photo_bytes)):
+            return PlannedItem(asset, SendAs.PHOTO)
         return (
-            PlannedItem(asset, SendAs.DOCUMENT, "original files requested")
+            PlannedItem(asset, SendAs.DOCUMENT, "preserve the downloaded photo")
             if asset.size_bytes <= caps.file_bytes
             else reject()
         )
-
-    if asset.kind is ItemKind.PHOTO:
-        ok, why = photo_is_native(asset, caps)
-        if ok:
-            return PlannedItem(asset, SendAs.PHOTO)
-        return PlannedItem(asset, SendAs.DOCUMENT, why) if asset.size_bytes <= caps.file_bytes else reject()
 
     if caps.video_bytes is not None and asset.size_bytes > caps.video_bytes:
         return Rejected(
@@ -194,19 +181,14 @@ def decide(asset: MediaAsset, mode: DeliveryMode, caps: Caps) -> PlannedItem | R
     )  # fmt: skip
 
 
-def _family(item: PlannedItem) -> str:
-    return "document" if item.send_as is SendAs.DOCUMENT else "media"
+class _HasSendType(Protocol):
+    @property
+    def send_as(self) -> str: ...
 
 
-def chunk(items: list[PlannedItem]) -> list[list[PlannedItem]]:
-    """Contiguous same-family runs, each cut into batches of <= 10. Order is never changed."""
-    runs: list[list[PlannedItem]] = []
-    for item in items:
-        if runs and _family(runs[-1][0]) == _family(item):
-            runs[-1].append(item)
-        else:
-            runs.append([item])
-    return [run[i : i + GROUP_MAX] for run in runs for i in range(0, len(run), GROUP_MAX)]
+def chunk[T: _HasSendType](items: Sequence[T]) -> list[tuple[T, ...]]:
+    """Split contiguous runs of one send type into batches of at most ten."""
+    return [batch for _, run in groupby(items, key=lambda item: item.send_as) for batch in batched(run, GROUP_MAX)]
 
 
 def plan_delivery(
@@ -219,21 +201,22 @@ def plan_delivery(
     original_button_enabled: bool = False,
     expected_count: int | None = None,
 ) -> DeliveryPlan:
-    decisions = [decide(a, mode, caps) for a in sorted(assets, key=lambda a: a.position)]
+    decisions = [decide(a, caps) for a in sorted(assets, key=lambda a: a.position)]
     planned = [d for d in decisions if isinstance(d, PlannedItem)]
     rejected = tuple(d for d in decisions if isinstance(d, Rejected))
     batches = chunk(planned)
+    has_photo = any(i.asset.kind is ItemKind.PHOTO for i in planned)
     attribution = plan_attribution(
         url,
         [len(batch) for batch in batches],
         platform=platform,
         mode=mode,
-        has_photo=any(i.asset.kind is ItemKind.PHOTO for i in planned),
+        has_photo=has_photo,
         original_button_enabled=original_button_enabled,
         expected_count=expected_count,
     )
     return DeliveryPlan(
-        steps=tuple(Step(tuple(batch), caption) for batch, caption in zip(batches, attribution.captions, strict=True)),
+        steps=tuple(Step(batch, caption) for batch, caption in zip(batches, attribution.captions, strict=True)),
         rejected=rejected,
         link_message=attribution.link_message,
         button_on_media=attribution.button_on_media,

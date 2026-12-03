@@ -101,7 +101,7 @@ def env(tmp_path):
     e.db.close()
 
 
-def fail_n(session: FakeSession, exc_factory, *, times=1, only="SendPhoto"):
+def fail_n(session: FakeSession, exc_factory, *, times=1, only="SendDocument"):
     state = {"n": 0}
 
     def rule(method):
@@ -125,12 +125,12 @@ async def test_incomplete_album_receipt_is_unknown_and_is_never_replayed(env, mo
     monkeypatch.setattr(env.session, "make_request", short_receipt)
     if route == "upload":
         env.add()
-        env.add(ItemKind.VIDEO)
+        env.add()
         outcome = await env.deliver()
     elif route == "url":
         outcome = await env.deliverer.deliver_direct_urls(
             env.job,
-            [DirectUrlItem(i, kind, f"https://example.invalid/{i}") for i, kind in enumerate(ItemKind)],
+            [DirectUrlItem(i, ItemKind.VIDEO, f"https://example.invalid/{i}") for i in range(2)],
         )
     else:
         post = CachedPost(
@@ -138,7 +138,7 @@ async def test_incomplete_album_receipt_is_unknown_and_is_never_replayed(env, mo
             post_id="ABCdef12345",
             delivery_mode=DeliveryMode.MEDIA,
             expected_count=2,
-            items=[CachedMediaItem(i, kind, kind.value, f"id-{i}") for i, kind in enumerate(ItemKind)],
+            items=[CachedMediaItem(i, ItemKind.PHOTO, "document", f"id-{i}") for i in range(2)],
         )
         outcome = await env.deliverer.deliver_cached(env.job, post)
 
@@ -150,11 +150,12 @@ async def test_incomplete_album_receipt_is_unknown_and_is_never_replayed(env, mo
 
 
 # ===================================================================================== single items
-async def test_instagram_photo_is_native_with_the_exact_url_and_bytes_without_a_button(env):  # AT03 / AT14
+async def test_instagram_photo_is_a_document_with_exact_url_and_bytes_without_a_button(env):  # AT03 / AT14
     a = env.add(data=b"\xff\xd8JPEGDATA" * 50)
     out = await env.deliver()
     (call,) = env.session.calls
-    assert type(call).__name__ == "SendPhoto" and call.chat_id == OWNER
+    assert type(call).__name__ == "SendDocument" and call.chat_id == OWNER
+    assert call.disable_content_type_detection is True
     assert call.caption == CLEAN_URL
     assert call.reply_parameters.message_id == 42 and call.reply_parameters.allow_sending_without_reply
     assert call.reply_markup is None
@@ -187,6 +188,13 @@ async def test_video_cap_cannot_be_bypassed_by_a_url_or_cached_file(env):
             [CachedMediaItem(0, ItemKind.VIDEO, "video", "some-id", size_bytes=size)],
         )  # fmt: skip
         assert await env.deliverer.deliver_cached(capped_job, cached) is None
+    assert not env.session.calls
+
+
+@pytest.mark.parametrize("kinds", [(ItemKind.PHOTO,), (ItemKind.VIDEO, ItemKind.PHOTO)])
+async def test_direct_url_delivery_rejects_posts_with_photos_before_any_send(env, kinds):
+    candidates = [DirectUrlItem(i, kind, f"https://example.invalid/{i}") for i, kind in enumerate(kinds)]
+    assert await env.deliverer.deliver_direct_urls(env.job, candidates) is None
     assert not env.session.calls
 
 
@@ -274,7 +282,8 @@ async def test_instagram_album_is_one_group_with_one_caption_and_no_original_fil
     out = await env.deliver()
     assert env.methods() == ["SendMediaGroup"]
     (group,) = env.session.calls
-    assert [type(m).__name__ for m in group.media] == ["InputMediaPhoto"] * 3
+    assert [type(m).__name__ for m in group.media] == ["InputMediaDocument"] * 3
+    assert all(m.disable_content_type_detection for m in group.media)
     assert [m.caption for m in group.media] == [CLEAN_URL, None, None]
     assert getattr(group, "reply_markup", None) is None  # media groups cannot hold a keyboard
     assert group.reply_parameters.message_id == 42
@@ -286,9 +295,9 @@ async def test_mixed_album_keeps_item_types_and_order(env):
     env.add(ItemKind.VIDEO, data=b"VID" * 100)
     env.add()
     await env.deliver()
-    group = env.session.calls[0]
-    assert [type(m).__name__ for m in group.media] == ["InputMediaPhoto", "InputMediaVideo", "InputMediaPhoto"]
-    assert group.media[1].supports_streaming is True and group.media[1].duration == 8
+    assert env.methods() == ["SendDocument", "SendVideo", "SendDocument", "SendMessage"]
+    video = env.session.calls[1]
+    assert video.supports_streaming is True and video.duration == 8
     assert [u[1] for u in env.session.uploads] == [
         a.local_path.read_bytes() for a in env.assets
     ]  # order == source order
@@ -298,7 +307,7 @@ async def test_eleven_photos_are_ten_in_a_group_then_one_single_then_the_link(en
     for _ in range(11):
         env.add()
     out = await env.deliver()
-    assert env.methods() == ["SendMediaGroup", "SendPhoto", "SendMessage"]
+    assert env.methods() == ["SendMediaGroup", "SendDocument", "SendMessage"]
     assert len(env.session.calls[0].media) == 10
     assert env.session.calls[1].caption == CLEAN_URL  # every batch is captioned
     assert env.session.calls[1].reply_markup is None
@@ -309,11 +318,12 @@ async def test_eleven_photos_are_ten_in_a_group_then_one_single_then_the_link(en
     assert env.db.get_job(env.job.id).delivered_count == 11
 
 
-@pytest.mark.parametrize(("route", "count"), [("upload", 12), ("cache", 12), ("url", 3)])
+@pytest.mark.parametrize("route", ["upload", "cache"])
 @pytest.mark.parametrize("enabled", [False, True])
-async def test_tiktok_carousel_has_only_the_final_link_with_its_button_preference(tmp_path, route, count, enabled):
+async def test_tiktok_carousel_has_only_the_final_link_with_its_button_preference(tmp_path, route, enabled):
     url = "https://www.tiktok.com/@user/photo/7300000000000000000"
     e = Env(tmp_path, url=f"{url}?tracking=1")
+    count = 12
     widths = [1290, *([1440] * (count - 1))]
     try:
         e.db.set_original_button_enabled(e.job.owner_id, e.job.platform, enabled)
@@ -321,21 +331,15 @@ async def test_tiktok_carousel_has_only_the_final_link_with_its_button_preferenc
             for width in widths:
                 e.add(width=width, height=1920)
             out = await e.deliver()
-        elif route == "cache":
-            items = [CachedMediaItem(i, ItemKind.PHOTO, "photo", f"id-{i}", w, 1920) for i, w in enumerate(widths)]
+        else:
+            items = [CachedMediaItem(i, ItemKind.PHOTO, "document", f"id-{i}", w, 1920) for i, w in enumerate(widths)]
             out = await e.deliverer.deliver_cached(
                 e.job, CachedPost(e.job.platform, "7300000000000000000", DeliveryMode.MEDIA, count, items)
             )
-        else:
-            out = await e.deliverer.deliver_direct_urls(
-                e.job,
-                [DirectUrlItem(i, ItemKind.PHOTO, f"https://cdn.example.invalid/{i}", w, 1920)
-                 for i, w in enumerate(widths)],
-            )  # fmt: skip
         assert out.confirmed_positions == list(range(count))
-        assert e.methods() == ["SendMediaGroup"] * (2 if count == 12 else 1) + ["SendMessage"]
+        assert e.methods() == ["SendMediaGroup", "SendMediaGroup", "SendMessage"]
         for group in e.session.of("SendMediaGroup"):
-            assert all(item.caption is None for item in group.media)
+            assert all(item.type == "document" and item.caption is None for item in group.media)
         (closing,) = e.session.of("SendMessage")
         assert closing.text == url
         if enabled:
@@ -403,7 +407,7 @@ async def test_flood_wait_is_waited_out_then_sent_exactly_once(env):  # AT20
     fail_n(env.session, lambda: TelegramRetryAfter(M, "Flood control", 3), times=1)
     out = await env.deliver()
     assert env.sleeps == [4.0]  # retry_after + 1
-    assert env.methods() == ["SendPhoto", "SendPhoto"] and len(env.session.uploads) == 1  # one SUCCESSFUL send
+    assert env.methods() == ["SendDocument", "SendDocument"] and len(env.session.uploads) == 1
     assert out.confirmed_positions == [0]
 
 
@@ -441,7 +445,7 @@ async def test_server_errors_and_timeouts_are_ambiguous_too(env, exc):
     env.add()
     fail_n(env.session, lambda: exc, times=99)
     out = await env.deliver()
-    assert out.unknown_positions == [0] and env.methods() == ["SendPhoto"]
+    assert out.unknown_positions == [0] and env.methods() == ["SendDocument"]
 
 
 async def test_too_large_is_a_definite_rejection_not_an_unknown(env):
@@ -454,38 +458,33 @@ async def test_too_large_is_a_definite_rejection_not_an_unknown(env):
     assert out.failure_codes == {0: ErrorCode.FILE_TOO_LARGE}
 
 
-async def test_a_rejected_native_photo_is_resent_once_as_a_document_losslessly(env):
-    a = env.add(data=b"PHOTOBYTES" * 20)
-    fail_n(env.session, lambda: TelegramBadRequest(M, "PHOTO_INVALID_DIMENSIONS"), times=1)
+async def test_a_rejected_native_video_is_resent_once_as_a_document_losslessly(env):
+    a = env.add(ItemKind.VIDEO, data=b"VIDEOBYTES" * 20)
+    fail_n(env.session, lambda: TelegramBadRequest(M, "bad video"), only="SendVideo")
     out = await env.deliver()
-    assert env.methods() == ["SendPhoto", "SendDocument"]
-    assert env.session.uploads == [("instagram_01.jpg", a.local_path.read_bytes())]  # same bytes, now as a file
+    assert env.methods() == ["SendVideo", "SendDocument"]
+    assert env.session.uploads == [("instagram_01.mp4", a.local_path.read_bytes())]  # same bytes, now as a file
     assert out.confirmed_positions == [0] and out.completeness is Completeness.COMPLETE
 
 
 async def test_a_rejected_album_falls_back_to_a_document_album(env):
     for _ in range(3):
-        env.add()
+        env.add(ItemKind.VIDEO)
     fail_n(env.session, lambda: TelegramBadRequest(M, "bad album"), times=1, only="SendMediaGroup")
     out = await env.deliver()
-    groups = [c for c in env.session.calls if type(c).__name__ == "SendMediaGroup"]
-    assert [type(m).__name__ for m in groups[1].media] == ["InputMediaDocument"] * 3
+    first, retry = env.session.of("SendMediaGroup")
+    assert [type(m).__name__ for m in first.media] == ["InputMediaVideo"] * 3
+    assert [type(m).__name__ for m in retry.media] == ["InputMediaDocument"] * 3
     assert out.confirmed_positions == [0, 1, 2]
 
 
 async def test_if_the_document_fallback_is_rejected_too_it_is_a_definite_failure_and_the_rest_continues(env):
-    for _ in range(11):
-        env.add()
-    state = {"n": 0}
-
-    def rule(method):
-        if type(method).__name__ in {"SendMediaGroup"}:
-            state["n"] += 1
-            return TelegramBadRequest(M, "nope")
-        return None
-
-    env.session.fail = rule
+    for _ in range(10):
+        env.add(ItemKind.VIDEO)
+    env.add()
+    fail_n(env.session, lambda: TelegramBadRequest(M, "nope"), times=2, only="SendMediaGroup")
     out = await env.deliver()
+    assert env.methods()[:3] == ["SendMediaGroup", "SendMediaGroup", "SendDocument"]
     assert set(out.failed_positions) == set(range(10)) and out.confirmed_positions == [10]  # the single still went out
     assert out.failure_codes[0] is ErrorCode.UPLOAD_FAILED and out.completeness is Completeness.PARTIAL
 

@@ -23,8 +23,8 @@ WORK = Path(__file__).resolve().parent / "work"  # absolute on every OS; never t
 URL = "https://www.instagram.com/p/ABCdef12345/?igsh=tracking"
 CLEAN_URL = "https://www.instagram.com/p/ABCdef12345/"
 X_URL = "https://x.com/user/status/1700000000000000000"
-CAPS = Caps(photo_bytes=9_500_000, file_bytes=49_000_000)
-LOCAL_CAPS = Caps(photo_bytes=9_500_000, file_bytes=1_900_000_000)
+CAPS = Caps(file_bytes=49_000_000)
+LOCAL_CAPS = Caps(file_bytes=1_900_000_000)
 
 
 def photo(pos, *, w=1080, h=1350, size=500_000, mime="image/jpeg"):
@@ -47,19 +47,29 @@ def sends(plan):
 
 
 # --- per-item decisions ---------------------------------------------------------------------------------------
+@pytest.mark.parametrize("mode", list(DeliveryMode))
+@pytest.mark.parametrize(
+    "asset",
+    [
+        photo(0),
+        photo(0, mime="image/png"),
+        photo(0, mime="image/webp"),
+        photo(0, mime="image/avif"),
+        photo(0, size=9_600_000),
+        photo(0, w=6000, h=4001),
+        photo(0, w=40, h=1000),
+    ],
+)
+def test_photos_are_sent_as_files_in_both_modes(asset, mode):
+    plan = plan_delivery([asset], mode=mode, caps=CAPS, url=URL)
+    assert sends(plan) == [[(0, "document")]]
+    assert plan.steps[0].items[0].asset is asset
+    assert not plan.rejected
+
+
 @pytest.mark.parametrize(
     ("asset", "expected", "why"),
     [
-        (photo(0), SendAs.PHOTO, None),
-        (photo(0, mime="image/png"), SendAs.PHOTO, None),
-        (photo(0, mime="image/webp"), SendAs.PHOTO, None),
-        (photo(0, mime="image/avif"), SendAs.DOCUMENT, "not accepted as a Telegram photo"),
-        (photo(0, size=9_600_000), SendAs.DOCUMENT, "photo size limit"),
-        (photo(0, w=6000, h=4001), SendAs.DOCUMENT, "dimensions exceed"),
-        (photo(0, w=40, h=1000), SendAs.DOCUMENT, "aspect ratio"),  # 25:1
-        (photo(0, w=1000, h=49), SendAs.DOCUMENT, "aspect ratio"),  # 20.4:1 exceeds the limit
-        (photo(0, w=1000, h=50), SendAs.PHOTO, None),  # exactly 20:1 is still allowed
-        (photo(0, w=5000, h=5000), SendAs.PHOTO, None),  # sum exactly 10000 is allowed
         (video(0), SendAs.VIDEO, None),
         (video(0, acodec=None), SendAs.VIDEO, None),  # silent video is fine
         (video(0, container="mov"), SendAs.VIDEO, None),
@@ -70,48 +80,41 @@ def sends(plan):
         (video(0, pix_fmt="yuv444p"), SendAs.DOCUMENT, "not natively playable"),
     ],
 )
-def test_media_mode_native_or_document(asset, expected, why):
-    item = decide(asset, DeliveryMode.MEDIA, CAPS)
+def test_video_native_or_document(asset, expected, why):
+    item = decide(asset, CAPS)
     assert item.send_as is expected
     assert (why is None and item.reason is None) or why in item.reason
 
 
 def test_hevc_goes_native_only_when_enabled():
-    assert (
-        decide(video(0, vcodec="hevc"), DeliveryMode.MEDIA, Caps(9_500_000, 49_000_000, native_hevc=True)).send_as
-        is SendAs.VIDEO
-    )
+    assert decide(video(0, vcodec="hevc"), Caps(CAPS.file_bytes, native_hevc=True)).send_as is SendAs.VIDEO
 
 
-def test_original_mode_sends_everything_as_documents_unmodified():
-    for a in (photo(0), photo(1, w=40, h=1000)):
-        assert decide(a, DeliveryMode.ORIGINAL, CAPS).send_as is SendAs.DOCUMENT
-    assert decide(video(2), DeliveryMode.ORIGINAL, CAPS).send_as is SendAs.VIDEO
-    assert decide(video(3, container="mkv"), DeliveryMode.ORIGINAL, CAPS).send_as is SendAs.DOCUMENT
+def test_original_mode_still_sends_compatible_videos_inline():
+    assets = [photo(0), video(1), video(2, container="mkv")]
+    plan = plan_delivery(assets, mode=DeliveryMode.ORIGINAL, caps=CAPS, url=URL)
+    assert sends(plan) == [[(0, "document")], [(1, "video")], [(2, "document")]]
 
 
 # --- size limits: never shrink, report instead (AT17) ----------------------------------------------------------------
 def test_oversized_files_are_rejected_not_reduced_on_the_hosted_profile():
     big_video, big_photo = video(0, size=60_000_000), photo(1, size=60_000_000)
     for asset in (big_video, big_photo):
-        for mode in (DeliveryMode.MEDIA, DeliveryMode.ORIGINAL):
-            r = decide(asset, mode, CAPS)
-            assert r.code is ErrorCode.FILE_TOO_LARGE and r.position == asset.position
+        r = decide(asset, CAPS)
+        assert r.code is ErrorCode.FILE_TOO_LARGE and r.position == asset.position
 
 
-def test_the_local_profile_lifts_only_the_file_cap_not_the_photo_rules():
-    assert decide(video(0, size=300_000_000), DeliveryMode.MEDIA, LOCAL_CAPS).send_as is SendAs.VIDEO
-    assert (
-        decide(photo(1, size=20_000_000), DeliveryMode.MEDIA, LOCAL_CAPS).send_as is SendAs.DOCUMENT
-    )  # still > photo cap
-    assert decide(video(2, size=2_100_000_000), DeliveryMode.ORIGINAL, LOCAL_CAPS).code is ErrorCode.FILE_TOO_LARGE
+def test_the_local_profile_supports_larger_videos_and_photo_files():
+    assert decide(video(0, size=300_000_000), LOCAL_CAPS).send_as is SendAs.VIDEO
+    assert decide(photo(1, size=60_000_000), LOCAL_CAPS).send_as is SendAs.DOCUMENT
+    assert decide(video(2, size=2_100_000_000), LOCAL_CAPS).code is ErrorCode.FILE_TOO_LARGE
 
 
 def test_boundary_sizes():
-    assert decide(video(0, size=49_000_000), DeliveryMode.MEDIA, CAPS).send_as is SendAs.VIDEO
-    assert decide(video(0, size=49_000_001), DeliveryMode.MEDIA, CAPS).code is ErrorCode.FILE_TOO_LARGE
-    assert decide(photo(0, size=9_500_000), DeliveryMode.MEDIA, CAPS).send_as is SendAs.PHOTO
-    assert decide(photo(0, size=9_500_001), DeliveryMode.MEDIA, CAPS).send_as is SendAs.DOCUMENT
+    assert decide(video(0, size=49_000_000), CAPS).send_as is SendAs.VIDEO
+    assert decide(video(0, size=49_000_001), CAPS).code is ErrorCode.FILE_TOO_LARGE
+    assert decide(photo(0, size=49_000_000), CAPS).send_as is SendAs.DOCUMENT
+    assert decide(photo(0, size=49_000_001), CAPS).code is ErrorCode.FILE_TOO_LARGE
 
 
 # --- batching (AT11) -------------------------------------------------------------------------------------------------------
@@ -142,9 +145,9 @@ def test_batch_sizes_are_two_to_ten_with_a_lone_remainder_sent_alone(n, expected
     assert all(len(s.items) <= 10 for s in plan.steps)
 
 
-def test_mixed_photo_and_video_albums_stay_together_in_order():
+def test_mixed_photo_and_video_albums_split_in_source_order():
     plan = plan_delivery([photo(0), video(1), photo(2)], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL)
-    assert sends(plan) == [[(0, "photo"), (1, "video"), (2, "photo")]]
+    assert sends(plan) == [[(0, "document")], [(1, "video")], [(2, "document")]]
 
 
 def test_a_document_fallback_between_videos_splits_runs_without_moving_anything():
@@ -154,10 +157,10 @@ def test_a_document_fallback_between_videos_splits_runs_without_moving_anything(
     assert sends(plan) == [[(0, "video"), (1, "video")], [(2, "document")], [(3, "video"), (4, "video")]]
 
 
-def test_documents_and_media_are_never_mixed_in_one_album():
-    assets = [photo(0), photo(1, w=40, h=1000), photo(2), photo(3)]
+def test_documents_and_videos_are_never_mixed_in_one_album():
+    assets = [photo(0), photo(1), video(2), video(3), photo(4)]
     plan = plan_delivery(assets, mode=DeliveryMode.MEDIA, caps=CAPS, url=URL)
-    assert sends(plan) == [[(0, "photo")], [(1, "document")], [(2, "photo"), (3, "photo")]]
+    assert sends(plan) == [[(0, "document"), (1, "document")], [(2, "video"), (3, "video")], [(4, "document")]]
     for step in plan.steps:
         assert len({i.send_as is SendAs.DOCUMENT for i in step.items}) == 1
 
@@ -180,7 +183,7 @@ def test_positions_with_gaps_keep_their_real_positions():
 
 def test_rejected_items_leave_the_rest_in_order_and_are_reported():
     plan = plan_delivery([photo(0), video(1, size=80_000_000), photo(2)], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL)
-    assert sends(plan) == [[(0, "photo"), (2, "photo")]]
+    assert sends(plan) == [[(0, "document"), (2, "document")]]
     assert [(r.position, r.code) for r in plan.rejected] == [(1, ErrorCode.FILE_TOO_LARGE)]
 
 
@@ -190,7 +193,7 @@ def test_video_cap_rejects_one_byte_over_and_does_not_apply_to_photos(mode):
     plan = plan_delivery(
         [photo(0, size=limit + 1), video(1, size=limit + 1), video(2, size=limit)],
         mode=mode,
-        caps=Caps(photo_bytes=9_500_000, file_bytes=49_000_000, video_bytes=limit),
+        caps=Caps(file_bytes=49_000_000, video_bytes=limit),
         url=URL,
     )
     assert [pos for step in plan.steps for pos in step.positions] == [0, 2]
@@ -246,9 +249,7 @@ def test_album_without_an_original_files_button_carries_its_caption(platform):
 
 
 def test_multi_step_plans_end_with_a_link_message_even_without_groups():
-    plan = plan_delivery(
-        [photo(0), photo(1, w=40, h=1000), video(2, container="mkv")], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL
-    )
+    plan = plan_delivery([photo(0), video(1)], mode=DeliveryMode.MEDIA, caps=CAPS, url=URL)
     assert len(plan.steps) == 2 and plan.link_message is not None and not plan.button_on_link
 
 
@@ -299,9 +300,7 @@ def test_caption_boundary():
 
 
 def test_chunk_never_reorders():
-    items = [
-        decide(a, DeliveryMode.MEDIA, CAPS)
-        for a in [photo(i) if i % 3 else video(i, container="mkv") for i in range(25)]
-    ]
+    assets = [photo(i) if i % 3 else video(i, container="mkv") for i in range(25)]
+    items = [decide(a, CAPS) for a in assets]
     flat = [i.asset.position for batch in chunk(items) for i in batch]
     assert flat == list(range(25))

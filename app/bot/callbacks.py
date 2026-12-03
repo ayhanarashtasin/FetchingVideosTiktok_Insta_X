@@ -72,16 +72,24 @@ async def _answer(cq: CallbackQuery, text: str | None = None, *, alert: bool = F
 # --------------------------------------------------------------------------------------
 async def on_settings(cq: CallbackQuery, ctx: AppContext, owner_id: int) -> None:
     choice = (cq.data or "")[len(SETTINGS_PREFIX) :]
-    try:
-        mode = DeliveryMode(choice)
-    except ValueError:
-        await _answer(cq, messages.ACTION_NOT_ALLOWED)
-        return
-    ctx.db.set_delivery_mode(owner_id, mode)
+    if choice in {"photo:source", "photo:inline", "photo:both"}:
+        # Old settings messages also turn on inline photos.
+        ctx.db.set_inline_photos_enabled(owner_id, choice != "photo:source")
+    else:
+        try:
+            mode = DeliveryMode(choice)
+        except ValueError:
+            await _answer(cq, messages.ACTION_NOT_ALLOWED)
+            return
+        ctx.db.set_delivery_mode(owner_id, mode)
+    mode = ctx.db.get_delivery_mode(owner_id, ctx.settings.default_delivery_mode)
+    inline_photos = ctx.db.inline_photos_enabled(owner_id)
     await _answer(cq, messages.SETTINGS_SAVED)
     if cq.message is not None and hasattr(cq.message, "edit_text"):
         try:
-            await cq.message.edit_text(messages.settings_text(mode), reply_markup=settings_keyboard(mode))
+            await cq.message.edit_text(
+                messages.settings_text(mode, inline_photos), reply_markup=settings_keyboard(mode, inline_photos)
+            )
         except Exception as exc:
             log_event(log, logging.DEBUG, "settings message not edited", error_type=type(exc).__name__)
 
@@ -146,6 +154,7 @@ def trigger_follow_up(
         request_key=request_key,
         parent_job_id=job.id,
         video_cap_bytes=job.video_cap_bytes,
+        inline_photos=job.inline_photos and not original,
     )
     return FollowUpOutcome(result=result)
 

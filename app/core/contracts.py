@@ -307,3 +307,4 @@ class JobRecord(_Model):
     updated_at: str
     expires_at: str
     video_cap_bytes: Annotated[int, Field(gt=0, strict=True)] | None = None
+    inline_photos: bool = False

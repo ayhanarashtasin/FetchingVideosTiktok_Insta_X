@@ -88,7 +88,7 @@ async def test_settings_shows_default_media_and_buttons(app):
     (call,) = app.session.of("SendMessage")
     assert "Media" in call.text
     labels = [b.text for row in call.reply_markup.inline_keyboard for b in row]
-    assert labels == ["✓ Media", "Original files"]
+    assert labels == ["✓ Media", "Original files", "✓ Source only", "Inline photos"]
 
 
 async def test_settings_choice_persists_and_applies_to_next_job(app):

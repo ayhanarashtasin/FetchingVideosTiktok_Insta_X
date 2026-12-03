@@ -25,7 +25,7 @@ from app.core.contracts import (
 from app.core.deadline import Deadline
 from app.core.errors import BotError, ErrorCode
 from app.core.url_validator import ValidatedUrl, parse_hosts_config
-from app.extractors.base import DirectUrlItem, ExtractionContext, PlatformAdapter, telegram_url_cap
+from app.extractors.base import TELEGRAM_URL_VIDEO_MAX_BYTES, DirectUrlItem, ExtractionContext, PlatformAdapter
 from app.extractors.direct_download import DirectMediaDownloader
 from app.extractors.fast_api import FastApiClient
 from app.extractors.finalize import finalize_outcome
@@ -39,7 +39,6 @@ from app.services.subprocess_runner import ProcessRunner, SubprocessRunner
 
 log = logging.getLogger(__name__)
 _DIRECT_VIDEO_EXTS = frozenset({"mp4", "mov"})
-_DIRECT_PHOTO_EXTS = frozenset({"jpg", "jpeg", "png", "webp"})
 
 
 class LocalExtractionBackend:
@@ -116,13 +115,13 @@ class LocalExtractionBackend:
     async def direct_url_candidates(
         self, job_id: object, manifest: PostManifest, deadline: Deadline
     ) -> list[DirectUrlItem] | None:
-        """Return public cookie-free CDN URLs discovered for `job_id` (in-process Media-mode fast send).
+        """Return public cookie-free video CDN URLs for `job_id` (in-process Media-mode fast send).
 
         Never returns URLs for Stories, restricted posts, incomplete/unverified manifests, or items
         needing cookies/custom headers. Does not consume the discovery cache so fallback `fetch()` works.
 
         Each URL's real size is probed first (one 1-byte range request each, concurrently). If any item
-        is KNOWN to exceed Telegram's fetch-by-URL ceiling (5 MB photo / 20 MB video), returns None:
+        is KNOWN to exceed Telegram's 20 MB fetch-by-URL ceiling, returns None:
         Telegram would refuse it anyway, so the job goes straight to download + upload instead of paying
         a doomed Telegram round trip first (e.g. every 1080p X video over 20 MB).
         """
@@ -151,7 +150,7 @@ class LocalExtractionBackend:
                 job_id=str(job_id),
                 positions=",".join(str(c.position) for c in over),
                 largest_mb=round(max(c.size_bytes or 0 for c in over) / 1e6, 1),
-                limit_mb=round(telegram_url_cap(over[0].kind) / 1e6),
+                limit_mb=round(TELEGRAM_URL_VIDEO_MAX_BYTES / 1e6),
             )
             return None
         return sized
@@ -162,6 +161,7 @@ class LocalExtractionBackend:
             or manifest.access is not Access.PERMITTED_PUBLIC
             or manifest.post_type is PostType.STORY
             or not manifest.items
+            or any(item.kind is not ItemKind.VIDEO for item in manifest.items)
             or not manifest.count_verified
             or manifest.skipped_media_warning
             or (manifest.expected_count is not None and len(manifest.items) != manifest.expected_count)
@@ -175,12 +175,7 @@ class LocalExtractionBackend:
         out: list[DirectUrlItem] = []
         for item in manifest.items:
             url, ext = found.urls.get(item.position, ("", ""))
-            ext = ext.lower()
-            if not url.startswith("https://"):
-                return None
-            if item.kind is ItemKind.PHOTO and ext not in _DIRECT_PHOTO_EXTS:
-                return None
-            if item.kind is ItemKind.VIDEO and ext not in _DIRECT_VIDEO_EXTS:
+            if not url.startswith("https://") or ext.lower() not in _DIRECT_VIDEO_EXTS:
                 return None
             out.append(
                 DirectUrlItem(

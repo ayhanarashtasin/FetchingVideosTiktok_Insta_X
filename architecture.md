@@ -283,7 +283,7 @@ Default native production runs single-process (`WORKER_MODE=inprocess`) under a 
 1. Select the highest available source representation per media item, preferring source resolution/quality metadata, then bitrate where comparable. Use actual video streams, not thumbnails or preview clips. For photos prefer the highest-resolution/full-size representation available through the permitted interface.
 2. For split video/audio streams, select high-quality compatible tracks and use FFmpeg stream copy to merge. Verify with FFprobe that an audio track is retained if present at source. Preserve rotation/aspect ratio, frame rate and source streams where possible.
 3. For Media mode, if the source is already Telegram-playable, send unchanged. If only container is incompatible, try lossless remux first; if the video is still non-native (e.g. HEVC when `NATIVE_HEVC=false`, 10-bit, VP9, AV1, Opus), fall back to transcoding via FFmpeg to H.264 (`yuv420p`) + AAC `.mp4` (`+faststart`) for inline playback, keeping Original-mode untouched and falling back to a document if transcoding fails.
-4. For Original files mode, send the downloaded photo file unchanged; send the downloaded/merged video without re-encoding. Preserve existing watermarks and metadata as available. Do not remove watermarks or generate clean variants through manipulation.
+4. Send downloaded photos unchanged in both modes. In Original files mode, send the downloaded/merged video without re-encoding unless the user set a video size cap. Preserve existing watermarks and metadata as available. Do not remove watermarks or generate clean variants through manipulation.
 5. Validate each file's actual size, type, dimensions, duration and streams. Enforce cumulative bytes during extraction to avoid exhausting disk. Keep enough free disk for temporary merge outputs.
 
 Example local-only inspection command (conceptual):
@@ -298,18 +298,18 @@ A stream-copy merge is allowed only if output container supports the chosen stre
 
 | Item / mode | Bot API method |
 | --- | --- |
-| Single compatible video in Media mode | `sendVideo` (streaming flag where appropriate) |
-| Single compatible photo in Media mode | `sendPhoto` |
-| Photo/video album in Media mode | `sendMediaGroup` using InputMediaPhoto / InputMediaVideo |
-| Original file or incompatible media | `sendDocument` |
-| Group of original files | `sendMediaGroup` with InputMediaDocument only |
+| Single compatible video | `sendVideo` (streaming flag where appropriate) |
+| Group of compatible videos | `sendMediaGroup` using `InputMediaVideo` |
+| Inline photo | `sendPhoto` or `sendMediaGroup` with `InputMediaPhoto` |
+| Single photo file or incompatible video | `sendDocument` |
+| Group of files | `sendMediaGroup` with `InputMediaDocument` only |
 | Final album source link/action | `sendMessage` with inline keyboard |
 
-Telegram allows 2-10 items per media group; document groups cannot be mixed with photo/video groups. Split a sequence into contiguous compatible runs and chunks of up to 10, preserving order. Send singletons through individual methods. For 11 photo items, send a group of 10 and one single photo, then a final source-link message. If item 3 is a document fallback between videos, deliver items 1-2, then item 3, then remaining media, in order. Keep group captions within Telegram's documented limits. For a long submitted URL that exceeds caption space, use a source-link reply below the item without truncating the URL.
+Send source-only photos as documents to preserve their bytes. If inline photos are selected, send them inline where possible and cache the largest photo returned by Telegram. Split mixed carousels into contiguous runs by send type, with up to ten items per group, preserving source order. For a URL that exceeds caption space, send the full URL below the media in a separate message.
 
-Use conservative hosted thresholds (e.g. 9.5 MB native photo and 49 MB general upload; MB interpreted conservatively in decimal bytes). Local API max is 2000 MB per file (use a safe configurable lower cap, e.g. 1900 MB). Local API does not remove all photo/dimension/format constraints; validate native delivery and use documents when required. The delivery mode and service profile are independent. No automatic public file hosting or external file-sharing link fallback.
+Use a conservative 49 MB hosted file cap or 1900 MB local file cap for source attachments. The native photo limit applies to inline photos and the generated X caption preview. The delivery mode and service profile are independent. No automatic public file hosting or external file-sharing link fallback.
 
-Original files buttons carry a compact opaque job ID within Telegram callback limits; verify callback owner/chat and TTL. Re-fetch permitted content on demand or use a confirmed reusable Telegram document file_id from that same bot if available. Do not assume a native photo file_id can be resent as an original document. The callback may fail if the Story is gone. A `/settings` preference allows direct original-file delivery while content is active.
+Original files buttons carry a compact opaque job ID within Telegram callback limits; verify callback owner/chat and TTL. Re-fetch permitted content on demand or use a confirmed reusable Telegram document file_id from that same bot if available. An inline photo file_id cannot be used for document delivery. The callback may fail if the Story is gone.
 
 ## 11. Job lifecycle and persistence
 

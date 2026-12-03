@@ -33,6 +33,7 @@ class AppContext:
         request_key: str = "",
         parent_job_id: str | None = None,
         video_cap_bytes: int | None = None,
+        inline_photos: bool | None = None,
     ) -> SubmitResult:
         """Create a job for an already-validated URL and try to reserve a queue slot."""
         job, request = self._new_job(
@@ -44,6 +45,7 @@ class AppContext:
             request_key=request_key,
             parent_job_id=parent_job_id,
             video_cap_bytes=video_cap_bytes,
+            inline_photos=self.db.inline_photos_enabled(owner_id) if inline_photos is None else inline_photos,
         )
         return self.queue.submit(job, request, validated)
 
@@ -59,6 +61,7 @@ class AppContext:
         video_cap_bytes: int | None = None,
     ) -> SubmitResult:
         handles = []
+        inline_photos = self.db.inline_photos_enabled(owner_id)
         for number, validated in links:
             job, request = self._new_job(
                 owner_id=owner_id,
@@ -68,6 +71,7 @@ class AppContext:
                 mode=mode,
                 request_key=f"batch:{number}",
                 video_cap_bytes=video_cap_bytes,
+                inline_photos=inline_photos,
             )
             handles.append(JobHandle(job, request, validated, batch=BatchPosition(number, total)))
         return self.queue.submit_batch(handles)
@@ -83,6 +87,7 @@ class AppContext:
         request_key: str,
         parent_job_id: str | None = None,
         video_cap_bytes: int | None = None,
+        inline_photos: bool,
     ) -> tuple[JobRecord, ExtractionRequest]:
         job_id = uuid.uuid4()
         job = self.db.new_job_record(
@@ -97,6 +102,7 @@ class AppContext:
             request_key=request_key,
             parent_job_id=parent_job_id,
             video_cap_bytes=video_cap_bytes,
+            inline_photos=inline_photos,
         )
         request = ExtractionRequest(
             job_id=job_id,

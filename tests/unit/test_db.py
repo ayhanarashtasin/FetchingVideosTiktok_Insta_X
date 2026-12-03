@@ -38,6 +38,7 @@ def test_migrations_apply_once(clock):
         "004_original_button_platforms.sql",
         "005_video_caps_and_post_text.sql",
         "006_post_screenshots.sql",
+        "007_photo_quality.sql",
     ]
     assert d.migrate() == []  # idempotent
     d.close()
@@ -59,6 +60,7 @@ def test_platform_button_preferences_preserve_the_old_x_choice_and_persist(tmp_p
             "004_original_button_platforms.sql",
             "005_video_caps_and_post_text.sql",
             "006_post_screenshots.sql",
+            "007_photo_quality.sql",
         ]
         assert not d.original_button_enabled(1, Platform.X) and d.original_button_enabled(2, Platform.X)
         assert not d.original_button_enabled(1, Platform.INSTAGRAM)
@@ -110,7 +112,7 @@ def test_video_cap_migration_preserves_uncapped_cache_and_stores_the_new_renditi
             (*key, 1, '[{"position":0,"kind":"video","send_as":"video","file_id":"old-file"}]',
              iso(clock()), "9999-01-01T00:00:00.000000Z"),
         )  # fmt: skip
-        assert d.migrate() == ["005_video_caps_and_post_text.sql", "006_post_screenshots.sql"]
+        assert d.migrate() == ["005_video_caps_and_post_text.sql", "006_post_screenshots.sql", "007_photo_quality.sql"]
         d.put_media_cache(newer, ttl_seconds=60)
         d.set_video_cap(1, cap)
     with closing(Database(path, clock=clock)) as d:

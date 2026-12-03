@@ -46,7 +46,10 @@ async def cmd_help(message: Message) -> None:
 
 async def cmd_settings(message: Message, ctx: AppContext, owner_id: int) -> None:
     mode = ctx.db.get_delivery_mode(owner_id, ctx.settings.default_delivery_mode)
-    await message.answer(messages.settings_text(mode), reply_markup=settings_keyboard(mode))
+    inline_photos = ctx.db.inline_photos_enabled(owner_id)
+    await message.answer(
+        messages.settings_text(mode, inline_photos), reply_markup=settings_keyboard(mode, inline_photos)
+    )
 
 
 async def cmd_original_button(message: Message, command: CommandObject, ctx: AppContext, owner_id: int) -> None:

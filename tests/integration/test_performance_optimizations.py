@@ -19,6 +19,7 @@ import socket
 import sys
 import time
 import uuid
+from contextlib import closing
 
 import aiohttp
 import pytest
@@ -689,7 +690,7 @@ async def test_x_oversized_top_variant_falls_back_fast_to_next_variant_with_capt
         hits_1080 = [h for h in srv.hits if h[0] == "/1080p.mp4"]
         assert all(rng == f"bytes=0-{RANGE_FIRST_BYTES - 1}" for _, rng in hits_1080)
 
-        plan = plan_delivery(result.assets, mode=DeliveryMode.MEDIA, caps=Caps(9_500_000, cap), url=x_url)
+        plan = plan_delivery(result.assets, mode=DeliveryMode.MEDIA, caps=Caps(cap), url=x_url)
         assert plan.steps[0].caption == x_url
         assert not plan.button_on_media and not plan.button_on_link
     finally:
@@ -1271,37 +1272,53 @@ async def test_x_fast_api_fxtwitter_and_syndication_fallback_skip_gallerydl(tmp_
 
 
 # ===================================================================================== Pre-extraction media_cache & Direct URL send
-async def test_media_cache_hit_skips_extraction_and_stale_file_id_self_heals(tmp_path, media):
+async def test_media_cache_refreshes_legacy_photos_and_reuses_original_files(tmp_path, media):
+    from app.core.contracts import DeliveryMode, Platform
+    from app.storage.db import CachedMediaItem, CachedPost, Database
     from tests.e2e import start_e2e
 
-    e = await start_e2e(tmp_path)
+    ig_url = "https://www.instagram.com/p/ABCdef12345/"
+
+    def seed_legacy_photo(settings):
+        with closing(Database(settings.db_path)) as db:
+            db.migrate()
+            db.put_media_cache(
+                CachedPost(Platform.INSTAGRAM, "ABCdef12345", DeliveryMode.MEDIA, 1, [
+                    CachedMediaItem(0, ItemKind.PHOTO, "photo", "compressed-id", 320, 240),
+                ]),
+                ttl_seconds=60,
+            )  # fmt: skip
+
+    e = await start_e2e(tmp_path, before_start=seed_legacy_photo)
     try:
-        ig_url = "https://www.instagram.com/p/ABCdef12345/"
         e.tools.gd_dump(ig_url, "gd_instagram_photo")
         e.tools.gd_files(ig_url, {1: media.jpg})
 
-        # 1st send populates media_cache.
+        # The legacy photo file_id is skipped and replaced with an original-file upload.
         await e.say(f"{ig_url}?utm=1", message_id=1)
         await e.idle()
         assert len(e.tools.calls_to("gallery_dl")) == 2
-        first_fid = e.server.calls_of("sendPhoto")[0].reply["photo"][-1]["file_id"]
+        (first,) = e.server.calls_of("sendDocument")
+        first_fid = first.reply["document"]["file_id"]
+        assert next(iter(first.files.values()))[1] == media.jpg.read_bytes()
+        assert not e.server.calls_of("sendPhoto")
 
         # 2nd send (different query string!) hits media_cache with ZERO gallery-dl calls.
         await e.say(f"{ig_url}?utm=2", message_id=2)
-        await e.server.wait_for(lambda: len(e.server.calls_of("sendPhoto")) == 2)
+        await e.server.wait_for(lambda: len(e.server.calls_of("sendDocument")) == 2)
         await e.idle()
         assert len(e.tools.calls_to("gallery_dl")) == 2
-        second = e.server.calls_of("sendPhoto")[1]
-        assert second.fields["photo"] == first_fid and not second.files
+        second = e.server.calls_of("sendDocument")[1]
+        assert second.fields["document"] == first_fid and not second.files
         assert second.fields["caption"] == ig_url
 
         # 3rd send: Telegram rejects the stale cached file_id (400) -> evicts cache & extracts fresh!
-        e.server.fail("sendPhoto", 400, "Bad Request: wrong file identifier", times=1)
+        e.server.fail("sendDocument", 400, "Bad Request: wrong file identifier", times=1)
         await e.say(f"{ig_url}?utm=3", message_id=3)
-        await e.server.wait_for(lambda: len(e.server.calls_of("sendPhoto")) == 4)
+        await e.server.wait_for(lambda: len(e.server.calls_of("sendDocument")) == 4)
         await e.idle()
         assert len(e.tools.calls_to("gallery_dl")) == 4  # re-extracted cleanly
-        assert e.server.calls_of("sendPhoto")[-1].files  # uploaded fresh bytes
+        assert e.server.calls_of("sendDocument")[-1].files  # uploaded fresh bytes
     finally:
         await e.stop()
 
@@ -1418,7 +1435,7 @@ async def test_direct_url_candidates_skip_url_send_over_telegram_fetch_limit(mak
             )
             out = await backend.direct_url_candidates(job_id, manifest, Deadline(5))
             assert cache.peek(job_id) is not None, "the fallback fetch() must still find the discovery"
-            assert stub.probed == [cdn]
+            assert stub.probed == ([cdn] if kind is ItemKind.VIDEO else [])
             return out
         finally:
             await backend.aclose()
@@ -1432,7 +1449,7 @@ async def test_direct_url_candidates_skip_url_send_over_telegram_fetch_limit(mak
     unknown = await candidates(None)  # CDN did not say: keep the URL attempt (Telegram decides, as before)
     assert unknown is not None and unknown[0].size_bytes is None
     assert await candidates(BotError(ErrorCode.INVALID_URL, "private", reason="unsafe_destination")) is None
-    assert await candidates(6_000_000, kind=ItemKind.PHOTO, ext="jpg") is None  # photo ceiling is 5 MB
+    assert await candidates(1_200_000, kind=ItemKind.PHOTO, ext="jpg") is None  # requires an original-file upload
 
 
 @requires_ffmpeg

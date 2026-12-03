@@ -41,13 +41,14 @@ HELP_TEXT = (
     "expire after 24 hours, and Highlights are not supported.\n"
     "- Profiles, hashtags and other pages are not supported.\n\n"
     "Quality\n"
-    "- Media mode (default): photos and videos you can view right in the chat. Telegram may compress photos.\n"
-    "- Original files mode: choose it in /settings to send photos as uncompressed files. Photo results can also "
-    "show an Original files button that fetches the source again.\n"
+    "- Choose Source only in /settings for unmodified photo files. Photo results can also show an "
+    "Original files button.\n"
+    "- Choose Inline photos to see the photo in chat. Telegram may compress or resize it.\n"
+    "- Media mode (default) prepares videos for inline playback. Original files mode keeps source video quality.\n"
     "- I compress videos to a size limit only when you set /maxcap.\n"
     "- X posts: I send a screenshot or caption image with the username and text after the media, when available.\n\n"
     "Commands\n"
-    "/settings - choose Media or Original files\n"
+    "/settings - choose the delivery mode and photo quality\n"
     "/maxcap 5MB - cap each video at 5 MB; /maxcap shows the current limit; /maxcap off disables it\n"
     "/enable ig, /enable tiktok, /enable x - show the Original files button for that platform\n"
     "/disable ig, /disable tiktok, /disable x - hide the button for that platform\n"
@@ -90,13 +91,14 @@ def batch_cancelled(*, queued: int) -> str:
     return f"Batch stopped. Removed {queued} queued link{'s' if queued != 1 else ''}."
 
 
-def settings_text(mode: DeliveryMode) -> str:
+def settings_text(mode: DeliveryMode, inline_photos: bool) -> str:
     current = (
-        "Media (viewable in chat; photos may be compressed)"
+        "Media (videos prepared for inline playback)"
         if mode is DeliveryMode.MEDIA
-        else ("Original files (photos sent as uncompressed files)")
+        else "Original files (source-quality videos)"
     )
-    return f"Delivery mode for new links:\n{current}\n\nChoose:"
+    photos = "Inline photos" if inline_photos else "Source only (unmodified file)"
+    return f"Delivery mode for new links:\n{current}\n\nPhoto delivery: {photos}"
 
 
 _PLATFORM_NAMES = {Platform.INSTAGRAM: "Instagram", Platform.TIKTOK: "TikTok", Platform.X: "X"}

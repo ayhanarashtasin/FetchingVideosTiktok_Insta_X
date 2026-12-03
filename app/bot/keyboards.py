@@ -48,17 +48,17 @@ def retry_keyboard(job_id: str) -> InlineKeyboardMarkup:
     )
 
 
-def settings_keyboard(current: DeliveryMode) -> InlineKeyboardMarkup:
-    def label(mode: DeliveryMode, text: str) -> str:
-        return ("✓ " if mode is current else "") + text
+def settings_keyboard(current: DeliveryMode, inline_photos: bool) -> InlineKeyboardMarkup:
+    def button(text: str, choice: str, selected: bool) -> InlineKeyboardButton:
+        return InlineKeyboardButton(text=("✓ " if selected else "") + text, callback_data=SETTINGS_PREFIX + choice)
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=label(DeliveryMode.MEDIA, "Media"), callback_data=SETTINGS_PREFIX + "media")],
+            [button("Media", "media", current is DeliveryMode.MEDIA)],
+            [button("Original files", "original", current is DeliveryMode.ORIGINAL)],
             [
-                InlineKeyboardButton(
-                    text=label(DeliveryMode.ORIGINAL, "Original files"), callback_data=SETTINGS_PREFIX + "original"
-                )
+                button("Source only", "photo:source", not inline_photos),
+                button("Inline photos", "photo:inline", inline_photos),
             ],
         ]
     )

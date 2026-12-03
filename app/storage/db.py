@@ -15,7 +15,7 @@ import sqlite3
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -204,6 +204,7 @@ class Database:
             updated_at=row["updated_at"],
             expires_at=row["expires_at"],
             video_cap_bytes=row["video_cap_bytes"],
+            inline_photos=bool(row["photo_sd"]),  # Preserve the old HD + SD selection as inline photos.
         )
 
     def new_job_record(
@@ -220,6 +221,7 @@ class Database:
         request_key: str = "",
         parent_job_id: str | None = None,
         video_cap_bytes: int | None = None,
+        inline_photos: bool = False,
     ) -> JobRecord:
         now = self._clock()
         return JobRecord(
@@ -237,6 +239,7 @@ class Database:
             updated_at=iso(now),
             expires_at=iso(now + timedelta(hours=ttl_hours)),
             video_cap_bytes=video_cap_bytes,
+            inline_photos=inline_photos,
         )
 
     def reserve_job(self, job: JobRecord, *, max_active_per_user: int) -> ReserveOutcome:
@@ -287,8 +290,8 @@ class Database:
             conn.executemany(
                 "INSERT INTO jobs (id, owner_id, chat_id, origin_message_id, original_url, platform, "
                 "delivery_mode, state, request_key, expected_count, delivered_count, result_message_ids, "
-                "error_code, parent_job_id, status_message_id, created_at, updated_at, expires_at, video_cap_bytes) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "error_code, parent_job_id, status_message_id, created_at, updated_at, expires_at, video_cap_bytes, "
+                "photo_sd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     (
                         job.id,
@@ -310,6 +313,7 @@ class Database:
                         job.updated_at,
                         job.expires_at,
                         job.video_cap_bytes,
+                        job.inline_photos,
                     )
                     for job in jobs
                 ),
@@ -545,21 +549,7 @@ class Database:
         now_dt = self._clock()
         now = iso(now_dt)
         expires_at = iso(now_dt + timedelta(seconds=ttl_seconds))
-        payload = json.dumps(
-            [
-                {
-                    "position": i.position,
-                    "kind": i.kind.value,
-                    "send_as": i.send_as,
-                    "file_id": i.file_id,
-                    "width": i.width,
-                    "height": i.height,
-                    "duration_seconds": i.duration_seconds,
-                    "size_bytes": i.size_bytes,
-                }
-                for i in entry.items
-            ]
-        )
+        payload = json.dumps([asdict(item) for item in entry.items])
         key = (entry.platform.value, entry.post_id, entry.delivery_mode.value, entry.video_cap_bytes or 0)
         with self._tx() as conn:
             conn.execute(
@@ -627,6 +617,21 @@ class Database:
             conn.execute("DELETE FROM post_screenshots WHERE platform = ? AND post_id = ?", (platform.value, post_id))
 
     # ------------------------------------------------------------------ preferences
+    def inline_photos_enabled(self, owner_id: int) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT photo_sd FROM photo_quality_preferences WHERE owner_id = ?", (owner_id,)
+            ).fetchone()
+        return bool(row["photo_sd"]) if row else False
+
+    def set_inline_photos_enabled(self, owner_id: int, enabled: bool) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO photo_quality_preferences (owner_id, photo_sd) VALUES (?, ?) "
+                "ON CONFLICT(owner_id) DO UPDATE SET photo_sd = excluded.photo_sd",
+                (owner_id, enabled),
+            )
+
     def get_video_cap(self, owner_id: int) -> int | None:
         with self._lock:
             row = self._conn.execute(
